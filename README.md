@@ -1,9 +1,10 @@
 # p-14181-catchup
 
-스프링부트 인증·인가 강의(1부 API KEY) **1강 ~ 24강**을 직접 따라 구현한 리포지터리입니다.
+스프링부트 인증·인가 강의(1부 API KEY) **1강 ~ 34강**을 직접 따라 구현한 리포지터리입니다.
 
 - 1~17강: 글 작성 API를 `apiKey`로 인증하는 단계까지
 - 18~24강: 회원가입·로그인 API를 만들고, 로그인으로 받은 `apiKey`를 `Authorization` 헤더에 담아 보내는 단계까지
+- 25~34강: 글·댓글의 작성/수정/삭제 전부에 인증·인가(권한 체크)를 붙이고, 중복된 인증 코드를 `Rq`로 모으는 단계까지
 
 ## 목차
 
@@ -17,6 +18,13 @@
 - [23강: apiKey를 Authorization 헤더로](#23강-apikey를-authorization-헤더로)
 - [24강: Postman Authorization 탭](#24강-postman-authorization-탭)
 - [18~24강 정리](#1824강-정리)
+- [25강: Authorization 헤더가 없을 때](#25강-authorization-헤더가-없을-때)
+- [26강: Postman 인증정보 상속](#26강-postman-인증정보-상속)
+- [27~28강: 글 수정·삭제 권한 체크](#2728강-글-수정삭제-권한-체크)
+- [29~30강: 댓글 인증·권한 체크](#2930강-댓글-인증권한-체크)
+- [31~32강: Rq와 @RequestScope](#3132강-rq와-requestscope)
+- [33~34강: 인증 로직을 Rq로 모으기](#3334강-인증-로직을-rq로-모으기)
+- [25~34강 정리](#2534강-정리)
 
 ---
 
@@ -318,3 +326,310 @@ post("/api/v1/posts")
 | POST | `/api/v1/members` | 회원가입 | 없음 |
 | POST | `/api/v1/members/login` | 로그인, apiKey 발급 | 없음 |
 | POST | `/api/v1/posts` | 글 작성 | `Authorization: Bearer {apiKey}` |
+
+---
+
+## 25강: Authorization 헤더가 없을 때
+
+### 커밋: Authorization 헤더 누락 시 MissingRequestHeaderException 처리
+
+`@RequestHeader("Authorization")`는 기본값이 **필수(required = true)** 입니다. 헤더가 아예 없으면 컨트롤러에 들어가기 전에 스프링이 `MissingRequestHeaderException`을 던지고, 처리하지 않으면 응답 형식이 우리 `RsData`와 달라집니다.
+
+`GlobalExceptionHandler`에 처리기를 추가합니다.
+
+```java
+@ExceptionHandler(MissingRequestHeaderException.class)
+public ResponseEntity<RsData<Void>> handle(MissingRequestHeaderException ex) {
+    return new ResponseEntity<>(
+            new RsData<>(
+                    "400-1",
+                    "%s-%s-%s".formatted(
+                            ex.getHeaderName(),        // 빠진 헤더 이름: Authorization
+                            "NotBlank",
+                            ex.getLocalizedMessage()
+                    )
+            ),
+            BAD_REQUEST
+    );
+}
+```
+
+| 상황 | 던져지는 예외 | 응답 |
+|---|---|---|
+| 헤더 자체가 없음 | `MissingRequestHeaderException` | **400-1** (25강에서 추가) |
+| 헤더는 있는데 짧음/빔 | `ConstraintViolationException` (`@NotBlank`, `@Size`) | 400-1 (9강 처리기) |
+| 헤더는 맞는데 없는 apiKey | `ServiceException` | 401-1 |
+
+- 메시지 형식 `필드-규칙-메시지`는 9강의 검증 오류 메시지 형식과 맞춘 것입니다.
+
+---
+
+## 26강: Postman 인증정보 상속
+
+코드 변경이 없는 강의라 커밋하지 않았습니다.
+
+1. 각 요청 → **Authorization** 탭 → Auth Type **Inherit auth from parent**
+2. 콜렉션 → **Authorization** 탭 → Auth Type **Bearer Token**, Token `{{apiKey}}`
+
+이렇게 하면 콜렉션에 한 번만 설정해도 모든 요청에 적용됩니다.
+
+| 수준 | 동작 | 우선순위 |
+|---|---|---|
+| 요청 | 폴더 설정을 상속, 필요하면 개별 설정 | 가장 높음 |
+| 폴더 | 콜렉션 설정을 상속, 필요하면 개별 설정 | 중간 |
+| 콜렉션 | 전체 요청의 공통 설정 | 가장 낮음 |
+
+- 가까운 쪽(요청)이 이깁니다. 특정 폴더나 요청만 다른 토큰을 쓰고 싶으면 그 수준에서 따로 설정합니다.
+
+---
+
+## 27~28강: 글 수정·삭제 권한 체크
+
+**인증과 인가의 차이**
+
+| 구분 | 질문 | 실패 시 |
+|---|---|---|
+| 인증 (Authentication) | 너 **누구**야? (apiKey로 신원 확인) | **401** Unauthorized |
+| 인가 (Authorization) | 너 이거 **해도 돼**? (권한 체크) | **403** Forbidden |
+
+- 예: "로그인은 했지만(인증 O) 남의 글을 수정하려 함(인가 X)" → 403
+
+### 커밋: 글 수정 시 인증 및 작성자 권한 체크 추가 (27강)
+
+```java
+public RsData<Void> modify(
+        @PathVariable int id,
+        @RequestBody @Valid PostModifyReqBody reqBody,
+        @NotBlank @Size(min = 30, max = 50) @RequestHeader("Authorization") String authorization  // 헤더 추가
+) {
+    String apiKey = authorization.replace("Bearer ", "");
+    Member actor = memberService.findByApiKey(apiKey)
+            .orElseThrow(() -> new ServiceException("401-1", "존재하지 않는 apiKey 입니다."));  // 인증
+
+    Post post = postService.findById(id).get();
+
+    if (!actor.equals(post.getAuthor()))
+        throw new ServiceException("403-1", "글 수정 권한이 없습니다.");  // 인가
+    ...
+}
+```
+
+`actor.equals(post.getAuthor())`가 제대로 동작하도록 `BaseEntity.equals()`도 고쳤습니다.
+
+```java
+@Override
+public boolean equals(Object o) {
+    if (!(o instanceof BaseEntity that)) return false;   // getClass() != o.getClass() → instanceof
+    return getId() == that.getId();                      // id → getId()
+}
+
+@Override
+public int hashCode() {
+    return Objects.hashCode(getId());                    // id → getId()
+}
+```
+
+- **왜 고쳐야 하나**: `post.getAuthor()`는 `LAZY`라서 진짜 `Member`가 아니라 **Hibernate 프록시**(`Member$HibernateProxy...`)가 들어 있습니다.
+  - `getClass()` 비교: `Member` vs `Member$HibernateProxy` → **다르다고 판단**해서 본인인데도 403이 나옵니다.
+  - `instanceof` 비교: 프록시는 `Member`를 상속하므로 통과합니다.
+  - `that.id` 직접 접근: 프록시 객체의 필드는 비어 있을 수 있습니다. `getId()`를 호출해야 프록시가 실제 값을 돌려줍니다.
+- 테스트도 "그 글의 작성자의 apiKey"를 헤더에 넣도록 바뀌었습니다.
+
+```java
+Post post = postService.findById(id).get();
+Member actor = post.getAuthor();
+String actorApiKey = actor.getApiKey();
+...
+.header("Authorization", "Bearer " + actorApiKey)
+```
+
+### 커밋: 글 삭제 시 작성자 권한 체크 추가 (28강)
+
+수정과 같은 구조입니다. `delete`에 `Authorization` 헤더를 받고, 인증 → 글 조회 → 작성자 비교(403-1) 순서로 검사합니다.
+
+---
+
+## 29~30강: 댓글 인증·권한 체크
+
+### 커밋: 댓글 작성 시 인증된 회원을 작성자로 등록 (29강)
+
+5강부터 임시로 쓰던 `findByUsername("user1")`를 드디어 없앱니다.
+
+```java
+public RsData<PostCommentDto> write(
+        @PathVariable int postId,
+        @Valid @RequestBody PostCommentWriteReqBody reqBody,
+        @NotBlank @Size(min = 30, max = 50) @RequestHeader("Authorization") String authorization
+) {
+    String apiKey = authorization.replace("Bearer ", "");
+    Member actor = memberService.findByApiKey(apiKey)
+            .orElseThrow(() -> new ServiceException("401-1", "존재하지 않는 apiKey 입니다."));  // user1 고정 → 로그인한 회원
+    ...
+}
+```
+
+- 댓글 작성은 **누구나** 할 수 있으므로 인증만 하고 인가(작성자 비교)는 없습니다.
+
+### 커밋: 댓글 수정, 삭제 시 작성자 권한 체크 추가 (30강)
+
+글 수정·삭제와 같은 패턴입니다. 비교 대상만 `post.getAuthor()` → `postComment.getAuthor()`입니다.
+
+```java
+if (!actor.equals(postComment.getAuthor()))
+    throw new ServiceException("403-1", "댓글 수정 권한이 없습니다.");   // 삭제는 "댓글 삭제 권한이 없습니다."
+```
+
+이 시점의 문제: 컨트롤러 메서드 **6군데**(글 작성·수정·삭제, 댓글 작성·수정·삭제)에 아래 3줄이 똑같이 복사되어 있습니다.
+
+```java
+@NotBlank @Size(min = 30, max = 50) @RequestHeader("Authorization") String authorization
+String apiKey = authorization.replace("Bearer ", "");
+Member actor = memberService.findByApiKey(apiKey).orElseThrow(...);
+```
+
+→ 31~33강에서 이 중복을 `Rq`로 모읍니다.
+
+---
+
+## 31~32강: Rq와 @RequestScope
+
+### 커밋: 요청 범위 빈 Rq 추가 (31강)
+
+```java
+@Component
+@RequestScope
+public class Rq {
+    public Member getActor() {
+        return null;   // 31강에서는 뼈대만
+    }
+}
+```
+
+`ApiV1PostController`에 `private final Rq rq;`를 넣고 `System.out.println`으로 `memberService`와 `rq`를 출력해 봅니다.
+
+**빈 스코프 비교** (위로 갈수록 오래 삶)
+
+| 스코프 | 인스턴스 생성 시점 |
+|---|---|
+| Singleton (기본값) | 애플리케이션 전체에 1개 |
+| Application | ServletContext 범위에 1개 |
+| Session | HTTP 세션마다 |
+| **Request** | **HTTP 요청마다** |
+| Prototype | 빈을 요청할 때마다 |
+
+| 구분 | RequestScope 빈 (`Rq`) | Singleton 빈 (`MemberService`) |
+|---|---|---|
+| 생명주기 | 요청 시작 → 생성, 요청 끝 → 소멸 | 앱 시작 → 생성, 앱 종료 → 소멸 |
+| 상태 | 요청별로 독립 (예: 현재 로그인한 회원) | 모든 요청이 공유 |
+| 스레드 안전성 | 요청마다 따로라 안전 | 동시 접근 주의 |
+
+- **왜 Request 스코프인가**: "지금 요청한 사람이 누구인지"는 요청마다 다릅니다. 싱글톤에 담으면 다른 사람 요청과 섞입니다.
+
+### 커밋: Rq 확인용 출력 코드 제거 (32강)
+
+31강에서 넣은 확인용 `System.out.println`과 `rq` 필드를 다시 뺍니다.
+
+**핵심: 컨트롤러는 싱글톤인데, 요청마다 바뀌는 `rq`를 어떻게 필드로 들고 있나?**
+
+컨트롤러 필드에 들어가는 것은 실제 `Rq`가 아니라 **프록시(RqProxy)** 입니다. 프록시는 "지금 요청의 실제 Rq"에게 호출을 넘겨줍니다.
+
+```
+요청 1
+  Controller → RqProxy → Rq 인스턴스 1   (객체 생성, 메서드 호출)
+  Controller → RqProxy → Rq 인스턴스 1   (이번에는 메서드 호출만, 새로 안 만듦)
+  요청 끝                              (인스턴스 1 소멸)
+
+요청 2
+  Controller → RqProxy → Rq 인스턴스 2   (객체 생성, 메서드 호출)
+  요청 끝                              (인스턴스 2 소멸)
+```
+
+- 한 요청 안에서 `rq`를 여러 번 써도 **객체는 하나**입니다.
+- 브라우저에서 F5를 두 번 누르면 요청이 2개이므로 `Rq`도 2개 생깁니다.
+
+---
+
+## 33~34강: 인증 로직을 Rq로 모으기
+
+### 커밋: 컨트롤러의 중복 인증 로직을 Rq로 이동 (33강)
+
+```java
+@Component
+@RequestScope
+@RequiredArgsConstructor
+public class Rq {
+    private final MemberService memberService;
+    private final HttpServletRequest req;          // 지금 요청 객체 (헤더를 직접 읽음)
+
+    public Member getActor() {
+        String headerAuthorization = req.getHeader("Authorization");
+
+        if (headerAuthorization == null || headerAuthorization.isBlank())
+            throw new ServiceException("401-1", "Authorization 헤더가 존재하지 않습니다.");
+
+        if (!headerAuthorization.startsWith("Bearer "))
+            throw new ServiceException("401-2", "Authorization 헤더가 Bearer 형식이 아닙니다.");
+
+        String apiKey = headerAuthorization.substring("Bearer ".length()).trim();
+
+        return memberService
+                .findByApiKey(apiKey)
+                .orElseThrow(() -> new ServiceException("401-3", "API 키가 유효하지 않습니다."));
+    }
+}
+```
+
+컨트롤러는 이렇게 짧아집니다.
+
+```java
+// 전
+public RsData<Void> delete(
+        @PathVariable int id,
+        @NotBlank @Size(min = 30, max = 50) @RequestHeader("Authorization") String authorization
+) {
+    String apiKey = authorization.replace("Bearer ", "");
+    Member actor = memberService.findByApiKey(apiKey).orElseThrow(...);
+
+// 후
+public RsData<Void> delete(@PathVariable int id) {
+    Member actor = rq.getActor();
+```
+
+| 변경 | 내용 |
+|---|---|
+| 컨트롤러 필드 | `MemberService memberService` → `Rq rq` |
+| 메서드 매개변수 | `@RequestHeader("Authorization") String authorization` 삭제 |
+| 인증 2줄 | `rq.getActor()` 한 줄 |
+| 헤더 검사 | `@NotBlank`/`@Size` 대신 `Rq`에서 직접 검사 (없음 401-1, 형식 오류 401-2, 없는 키 401-3) |
+
+- `replace("Bearer ", "")` 대신 `startsWith` + `substring`을 쓰므로 `Bearer`가 빠진 잘못된 헤더도 걸러냅니다.
+- 인증 방식이 바뀌어도(예: 나중에 JWT, 쿠키) **`Rq` 한 곳만 고치면** 모든 컨트롤러에 적용됩니다.
+
+### 34강: Rq의 역할 (커밋 없음)
+
+코드 변경이 없는 강의라 커밋하지 않았습니다.
+
+- `Rq`는 **컨트롤러 수준에서 생기는 중복 코드를 모아 두는 곳**입니다. 헤더 읽기, 현재 회원 찾기처럼 "요청"에 관한 일을 맡습니다.
+- 업무 규칙(중복 아이디 검사 등)은 19강처럼 **서비스**에 둡니다. `Rq`는 서비스를 대신하지 않습니다.
+
+---
+
+## 25~34강 정리
+
+| 문제 | 해결 |
+|---|---|
+| 헤더가 없으면 응답 형식이 깨진다 | 25강: `MissingRequestHeaderException` 처리 |
+| 콜렉션·요청마다 토큰을 따로 넣어야 한다 | 26강: Postman 인증정보 상속 |
+| 남의 글·댓글을 수정·삭제할 수 있다 | 27~30강: 작성자 비교(인가), 실패 시 403 |
+| 프록시 때문에 본인인데도 equals가 false | 27강: `BaseEntity.equals`를 `instanceof` + `getId()`로 |
+| 댓글 작성자가 user1 고정 | 29강: 인증된 회원을 작성자로 |
+| 인증 코드가 6군데 복사되어 있다 | 31~33강: `@RequestScope` 빈 `Rq.getActor()` |
+
+| 메서드 | URL | 인증 | 인가 |
+|---|---|---|---|
+| POST | `/api/v1/posts` | O | - |
+| PUT | `/api/v1/posts/{id}` | O | 글 작성자만 |
+| DELETE | `/api/v1/posts/{id}` | O | 글 작성자만 |
+| POST | `/api/v1/posts/{postId}/comments` | O | - |
+| PUT | `/api/v1/posts/{postId}/comments/{id}` | O | 댓글 작성자만 |
+| DELETE | `/api/v1/posts/{postId}/comments/{id}` | O | 댓글 작성자만 |
