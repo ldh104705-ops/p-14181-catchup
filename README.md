@@ -1,11 +1,13 @@
 # p-14181-catchup
 
-스프링부트 인증·인가 강의(1부 API KEY, 2부 HttpOnly 쿠키) **1강 ~ 52강**을 직접 따라 구현한 리포지터리입니다.
+스프링부트 인증·인가 강의(1부 API KEY, 2부 HttpOnly 쿠키, 3부 Access Token(JWT)) **1강 ~ 75강**을 직접 따라 구현한 리포지터리입니다.
 
 - 1~17강: 글 작성 API를 `apiKey`로 인증하는 단계까지
 - 18~24강: 회원가입·로그인 API를 만들고, 로그인으로 받은 `apiKey`를 `Authorization` 헤더에 담아 보내는 단계까지
 - 25~34강: 글·댓글의 작성/수정/삭제 전부에 인증·인가(권한 체크)를 붙이고, 중복된 인증 코드를 `Rq`로 모으는 단계까지
 - 35~52강: 권한 체크를 엔티티로 옮기고 테스트 보강, 내 정보 API, 로그인 시 **HttpOnly 쿠키**로 apiKey 발급, 헤더·쿠키 둘 다로 인증
+- 53~59강: 개발용 apiKey 고정(`AppConfig`), 로그아웃(쿠키 삭제), Swagger 문서에서 로그인
+- 60~75강: **JWT 액세스 토큰** 도입. 만들고(`Ut.jwt.toString`), 검증하고(`isValid`), 내용 꺼내고(`payload`), 로그인 때 발급해서 인증에 우선 사용
 
 ## 목차
 
@@ -34,6 +36,17 @@
 - [48~50강: 로그인 시 apiKey 쿠키 발급](#4850강-로그인-시-apikey-쿠키-발급)
 - [51~52강: 쿠키로도 인증, getActor 리팩토링](#5152강-쿠키로도-인증-getactor-리팩토링)
 - [35~52강 정리](#3552강-정리)
+- [53~54강: 개발용 apiKey를 username으로 고정](#5354강-개발용-apikey를-username으로-고정)
+- [55강: 로그아웃](#55강-로그아웃)
+- [56~57강: Swagger 문서에서 로그인](#5657강-swagger-문서에서-로그인)
+- [58~59강: 쿠키 삭제 리팩토링, 쿠키 만료](#5859강-쿠키-삭제-리팩토링-쿠키-만료)
+- [60~63강: 왜 액세스 토큰(JWT)인가](#6063강-왜-액세스-토큰jwt인가)
+- [64~66강: JWT 만들기](#6466강-jwt-만들기)
+- [67~68강: 회원정보가 담긴 액세스 토큰](#6768강-회원정보가-담긴-액세스-토큰)
+- [69~72강: JWT 검증과 payload 꺼내기](#6972강-jwt-검증과-payload-꺼내기)
+- [73강: 시크릿 키와 만료기간을 설정파일로](#73강-시크릿-키와-만료기간을-설정파일로)
+- [74~75강: 로그인 때 발급, 인증에 우선 사용](#7475강-로그인-때-발급-인증에-우선-사용)
+- [53~75강 정리](#5375강-정리)
 
 ---
 
@@ -971,3 +984,899 @@ public class Rq {
 | 401-2 | `Authorization` 헤더가 `Bearer `로 시작하지 않음 |
 | 401-3 | 없는 apiKey |
 | 403-1 / 403-2 | 수정 / 삭제 권한 없음 |
+
+---
+
+# 3부 앞부분: 개발 편의, 로그아웃, 그리고 JWT
+
+## 53~54강: 개발용 apiKey를 username으로 고정
+
+### 왜 하나
+
+apiKey는 회원가입 때 `UUID.randomUUID()`로 만들어집니다. 그래서 DB를 지우고 서버를 다시 켤 때마다 키가 바뀌고, Postman이나 테스트에 넣을 키를 매번 H2 콘솔에서 다시 복사해야 합니다.
+→ **샘플 회원 5명만큼은 apiKey를 username과 똑같이** 만들어 둡니다. user1의 apiKey는 그냥 `user1`이 됩니다.
+
+### 커밋: Member에 modifyApiKey 추가, 초기 회원 apiKey를 username으로 설정 (53강)
+
+`src/main/java/com/back/domain/member/member/entity/Member.java`
+
+```java
+public void modifyApiKey(String apiKey) {   // ★ apiKey를 바꾸는 메서드 (세터 대신 의도가 드러나는 이름)
+    this.apiKey = apiKey;
+}
+```
+
+`src/main/java/com/back/global/initData/BaseInitData.java`
+
+```java
+@Transactional
+public void work1() {
+    if (memberService.count() > 0) return;
+
+    Member memberSystem = memberService.join("system", "1234", "시스템");   // ★ join이 돌려준 회원을 받아서
+    memberSystem.modifyApiKey(memberSystem.getUsername());                   // ★ apiKey = "system"
+
+    Member memberAdmin = memberService.join("admin", "1234", "관리자");
+    memberAdmin.modifyApiKey(memberAdmin.getUsername());                     // ★ apiKey = "admin"
+    ...  // user1, user2, user3 도 같은 방식
+}
+```
+
+- `save`를 다시 부르지 않아도 됩니다. `@Transactional` 안에서 엔티티 값을 바꾸면 트랜잭션이 끝날 때 **변경 감지(dirty checking)** 로 UPDATE가 나갑니다.
+- 이제 Postman이나 테스트에서 `Authorization: Bearer user1`만 쓰면 user1로 인증됩니다.
+
+### 커밋: AppConfig 추가, 운영 환경이 아닐 때만 apiKey를 username으로 설정 (54강)
+
+apiKey가 `user1`인 건 **운영 서버에서는 대형 사고**입니다. 아이디만 알면 누구나 그 사람으로 인증되기 때문입니다.
+→ 이 작업은 **운영(prod) 모드가 아닐 때만** 하도록 막습니다.
+
+`src/main/java/com/back/global/app/AppConfig.java` (신규)
+
+```java
+package com.back.global.app;
+
+import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
+
+@Configuration
+public class AppConfig {
+    private static Environment environment;              // ★ static 필드
+
+    public AppConfig(Environment environment) {          // ★ 생성자로 받은 걸 static 필드에 저장
+        AppConfig.environment = environment;
+    }
+
+    public static boolean isDev() {
+        return environment.matchesProfiles("dev");       // ★ 현재 활성 프로필이 dev인가
+    }
+
+    public static boolean isTest() {
+        return !environment.matchesProfiles("test");
+    }
+
+    public static boolean isProd() {
+        return environment.matchesProfiles("prod");
+    }
+
+    public static boolean isNotProd() {
+        return !isProd();
+    }
+}
+```
+
+`BaseInitData`
+
+```java
+Member memberSystem = memberService.join("system", "1234", "시스템");
+if (AppConfig.isNotProd()) memberSystem.modifyApiKey(memberSystem.getUsername());   // ★ 운영이 아닐 때만
+```
+
+- `Environment`는 스프링이 가진 환경 정보입니다. `application.yaml`의 `spring.profiles.active: dev`, 테스트의 `@ActiveProfiles("test")` 같은 **활성 프로필**을 알려 줍니다.
+- 메서드를 `static`으로 만든 이유 (강의 설명):
+  - **편의성**: 다른 클래스에서 `Environment`를 주입받을 필요 없이 `AppConfig.isDev()`로 바로 호출할 수 있습니다.
+  - **가독성**: `if (AppConfig.isDev())`가 `if (environment.matchesProfiles("dev"))`보다 읽기 쉽습니다.
+
+> 강사 코드 그대로 옮겼기 때문에 두 군데가 눈에 띕니다.
+> - `isTest()`에 `!`가 붙어 있어서 이름과 반대로 동작합니다. 아직 쓰는 곳은 없습니다.
+> - `BaseInitData`의 admin, user1~3은 조건 없는 `modifyApiKey` 줄이 남아 있어서 운영에서도 바뀝니다. 조건 있는 줄만 남기는 게 의도에 맞습니다.
+
+### 커밋: AppConfig의 Environment 주입을 setter 방식으로 변경 (54강)
+
+```java
+@Configuration
+public class AppConfig {
+    private static Environment environment;
+
+    @Autowired                                               // ★ 스프링이 빈을 만들 때 이 메서드를 호출
+    public void setEnvironment(Environment environment) {   // ★ static을 붙이면 안 됨 (스프링은 인스턴스 메서드만 호출)
+        AppConfig.environment = environment;
+    }
+    ...
+}
+```
+
+**static 필드에 의존성 주입 받는 방법**
+
+| 방법 | 방법 설명 | 롬복 |
+|---|---|---|
+| 생성자 주입 | 생성자 파라미터로 받아서 static 필드에 대입 | `@RequiredArgsConstructor` 못 씀 (final 인스턴스 필드만 대상) |
+| setter 주입 | `@Autowired`를 붙인 **non-static** setter에서 static 필드에 대입 | 못 씀, 직접 작성 |
+
+- `@Autowired`를 static 필드에 바로 붙이면 스프링이 무시합니다. 그래서 위 두 가지 우회 방법을 씁니다.
+
+---
+
+## 55강: 로그아웃
+
+### 핵심: HttpOnly 쿠키는 백엔드만 지울 수 있다
+
+`apiKey` 쿠키는 HttpOnly라서 프론트의 JS가 `document.cookie`로 지울 수 없습니다. 그래서 **로그아웃 = 서버에 요청 → 서버가 "이 쿠키 지워" 응답**입니다.
+
+쿠키를 지우는 방법: 같은 이름, 같은 `path`로 **`Max-Age=0`** 쿠키를 다시 내려 보내면 브라우저가 바로 지웁니다.
+
+### 커밋: 로그아웃 테스트 케이스 추가
+
+`ApiV1MemberControllerTest`
+
+```java
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;   // ★ get, post 따로 → * (delete 추가 위해)
+
+@Test
+@DisplayName("로그아웃")
+void t6() throws Exception {
+    ResultActions resultActions = mvc
+            .perform(
+                    delete("/api/v1/members/logout")                  // ★ DELETE 메서드
+            )
+            .andDo(print());
+
+    resultActions
+            .andExpect(handler().handlerType(ApiV1MemberController.class))
+            .andExpect(handler().methodName("logout"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.resultCode").value("200-1"))
+            .andExpect(jsonPath("$.msg").value("로그아웃 되었습니다."))
+            .andExpect(result -> {
+                Cookie apiKeyCookie = result.getResponse().getCookie("apiKey");
+                assertThat(apiKeyCookie.getValue()).isEmpty();        // ★ 값은 비어 있고
+                assertThat(apiKeyCookie.getMaxAge()).isEqualTo(0);    // ★ 수명 0 → 브라우저가 삭제
+                assertThat(apiKeyCookie.getPath()).isEqualTo("/");    // ★ 만들 때와 같은 path여야 같은 쿠키로 인식
+                assertThat(apiKeyCookie.isHttpOnly()).isTrue();
+            });
+}
+```
+
+### 커밋: 로그아웃 기능 구현
+
+`ApiV1MemberController`
+
+```java
+@DeleteMapping("/logout")                 // ★ 로그인 "상태"를 지운다는 의미로 DELETE
+public RsData<Void> logout() {
+    rq.deleteCookie("apiKey");            // ★
+
+    return new RsData<>(
+            "200-1",
+            "로그아웃 되었습니다."
+    );
+}
+```
+
+`Rq`
+
+```java
+public void deleteCookie(String name) {
+    Cookie cookie = new Cookie(name, "");
+    cookie.setPath("/");
+    cookie.setHttpOnly(true);
+    cookie.setMaxAge(0);                  // ★ 핵심
+
+    resp.addCookie(cookie);
+}
+```
+
+- 컨트롤러에서 안 쓰게 된 `Cookie`, `HttpServletResponse` import도 정리했습니다.
+
+**Postman으로 확인**
+
+- 로그아웃 요청 → 응답 **Headers** 탭에 `Set-Cookie: apiKey=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:10 GMT; Path=/; HttpOnly`
+  - `Expires`가 1970년(과거)이라 브라우저 입장에서는 "이미 만료된 쿠키"입니다.
+- 요청 화면 오른쪽 **Cookies** 버튼 → `localhost 0 cookies`
+- 헤더 방식으로 쓰는 Postman 콜렉션 변수 `apiKey`도 비우려면, 로그아웃 요청 **Scripts → After response**에 `pm.collectionVariables.set("apiKey", "");`를 넣습니다.
+
+---
+
+## 56~57강: Swagger 문서에서 로그인
+
+### 56강: 쿠키라서 Swagger에서도 그냥 된다 (커밋 없음)
+
+`http://localhost:8080/swagger-ui/index.html` + 크롬 개발자도구 **애플리케이션 → 쿠키 → http://localhost:8080**
+
+1. 처음: `apiKey` 쿠키 없음
+2. `POST /api/v1/members/login` 실행 (`user2` / `1234`) → `apiKey = user2` 쿠키 생김 (HttpOnly 체크)
+3. `POST /api/v1/posts` 실행 → **201**, 작성자 `유저2`. 헤더를 안 넣었는데도 쿠키가 따라가서 인증됨
+4. `DELETE /api/v1/members/logout` 실행 → `apiKey` 쿠키 사라짐
+
+### 커밋: OpenAPI 문서에 Bearer 인증 SecurityScheme 추가 (57강)
+
+쿠키 말고 **헤더 방식**도 Swagger에서 테스트하고 싶을 때 씁니다.
+
+`src/main/java/com/back/global/springDoc/SpringDocConfig.java`
+
+```java
+@SecurityScheme(
+        name = "bearerAuth",                 // ★ 이 인증 방식의 이름 (아래에서 이 이름으로 참조)
+        type = SecuritySchemeType.HTTP,
+        bearerFormat = "JWT",
+        scheme = "bearer"                    // ★ Authorization: Bearer <입력값>
+)
+public class SpringDocConfig {
+```
+
+- 문서 오른쪽 위에 **Authorize** 버튼이 생깁니다. 여기에 키를 입력합니다.
+
+### 커밋: 컨트롤러에 SecurityRequirement 적용 (57강)
+
+```java
+@Tag(name = "ApiV1PostController", description = "API 글 컨트롤러")
+@SecurityRequirement(name = "bearerAuth")    // ★ 이 컨트롤러 API들은 Authorize에 입력한 값을 헤더에 실어 보냄
+public class ApiV1PostController {
+```
+
+- 회원, 글, 댓글 컨트롤러 3개에 붙였습니다.
+- `@SecurityScheme`은 "이런 인증 방식이 있다"는 선언이고, `@SecurityRequirement`는 "이 API는 그 방식을 쓴다"는 연결입니다. 둘 다 있어야 요청에 헤더가 붙습니다.
+
+---
+
+## 58~59강: 쿠키 삭제 리팩토링, 쿠키 만료
+
+### 58강: 글쓰기에서 인증이 처리되는 흐름 (커밋 없음)
+
+```
+로그인 → 서버가 Set-Cookie: apiKey=...
+     ↓
+글 작성 요청 → 브라우저가 Cookie: apiKey=... 자동 첨부 (앱이면 Authorization 헤더)
+     ↓
+컨트롤러 → rq.getActor() → 헤더 or 쿠키에서 apiKey → DB 조회 → Member
+     ↓
+postService.write(actor, ...)
+```
+
+### 커밋: deleteCookie가 setCookie를 재사용하도록 변경 (59강)
+
+`Rq`
+
+```java
+public void setCookie(String name, String value) {
+    if (value == null) value = "";                // ★ null 이 오면 빈 문자열로
+
+    Cookie cookie = new Cookie(name, value);
+    cookie.setPath("/");
+    cookie.setHttpOnly(true);
+
+    // 값이 없다면 해당 쿠키변수를 삭제하라는 뜻
+    if (value.isBlank()) {
+        cookie.setMaxAge(0);                      // ★ 빈 값 = 삭제
+    }
+
+    resp.addCookie(cookie);
+}
+
+public void deleteCookie(String name) {
+    setCookie(name, null);                        // ★ 중복 코드 제거: 삭제 = 빈 값으로 set
+}
+```
+
+- 쿠키를 만드는 규칙(`path`, `httpOnly`)이 `setCookie` 한 곳에만 있으니 나중에 `Secure`, `SameSite` 같은 옵션을 추가해도 한 곳만 고치면 됩니다.
+
+### 쿠키 만료 두 종류
+
+| 종류 | 만드는 법 | 언제 사라지나 | 예 |
+|---|---|---|---|
+| 세션 쿠키 | `Max-Age` / `Expires` 안 줌 | 브라우저 창이 모두 닫힐 때 | 자동로그인 없는 로그인 |
+| 영구 쿠키 | `Max-Age=86400` 처럼 지정 | 지정한 시간이 지날 때 (껐다 켜도 유지) | 자동로그인, 장바구니 |
+
+지금 `apiKey` 쿠키는 만료를 안 정했으니 **세션 쿠키**입니다.
+
+---
+
+## 60~63강: 왜 액세스 토큰(JWT)인가
+
+### 61~62강: 지금 구조의 문제
+
+인증이 필요한 요청마다 이 쿼리가 실행됩니다.
+
+```sql
+SELECT * FROM member WHERE api_key = ?
+```
+
+apiKey는 그냥 랜덤 문자열이라 **진짜인지 알려면 DB에 물어보는 수밖에 없습니다.** 나쁜 건 아니지만, 요청이 많아지면 인증만으로 DB가 바빠집니다.
+
+글 작성 한 번에 나가는 SQL (67강)
+
+| 방식 | SQL |
+|---|---|
+| apiKey | SELECT (회원 조회) + INSERT (글 저장) = **2번** |
+| accessToken (최종 목표) | INSERT = **1번** |
+
+### 63강: 위조지폐 비유
+
+| | 방법 | 우리 코드 |
+|---|---|---|
+| 방법 1 (느림) | 일련번호를 한국은행 DB에 조회 | **apiKey** |
+| 방법 2 (빠름) | 위조지폐 전문가가 지폐 자체의 상태를 확인 | **accessToken** |
+
+### 63강: JWT가 필요한 이유 3단계
+
+| 단계 | 토큰에 담은 것 | 장점 | 단점 |
+|---|---|---|---|
+| 1 | `{id: 1}` | | 정보가 부족해서 결국 **SELECT 필요** |
+| 2 | `{id: 1, username: "admin", name: "홍", roles: ["ADMIN"]}` | 정보가 충분해서 **SELECT 불필요** | **조작됐는지 알 방법이 없다** |
+| 3 | JWT = JSON + **서명** | 조작 여부를 바로 확인 | 시크릿 키가 유출되면 안 됨 |
+
+2단계의 위험을 예로 들면, 토큰이 그냥 `3, user1, 유저1`이면 누구나 `1, admin, 관리자`로 고쳐서 보낼 수 있습니다. 서버는 DB를 안 보니 관리자로 믿어 버립니다.
+
+3단계에서는 서버만 아는 **시크릿 키**로 서명을 붙입니다. 내용을 한 글자라도 바꾸면 서명이 맞지 않아서 위조가 드러납니다.
+
+- 편지 = JSON
+- 밀랍 인장 = 시크릿 키로 만든 서명
+
+### 60강: 액세스 토큰 vs 리프레시 토큰
+
+| 구분 | 액세스 토큰 | 리프레시 토큰 |
+|---|---|---|
+| 수명 | 짧음 (15분~1시간) | 김 (원하는 만큼) |
+| 폐기 가능 | **불가능** (JWT 특성상) | 가능 (서버에서 삭제) |
+| 저장 위치 | 클라이언트 | 클라이언트 / 서버 |
+| 용도 | API 요청 인증 | 새 액세스 토큰 발급 (이걸로도 인증 가능) |
+| 서버 부하 | 없음 (Stateless) | 있음 (DB 조회) |
+
+→ 지금의 **apiKey는 리프레시 토큰 역할**로 계속 쓰고, 새로 **JWT 액세스 토큰**을 추가합니다.
+
+---
+
+## 64~66강: JWT 만들기
+
+### JWT 생성에 필요한 것
+
+| 재료 | 설명 |
+|---|---|
+| 서명키 (SecretKey) | 서버만 아는 비밀 문자열로 만든 키 |
+| 서명 알고리즘 | HS256, HS512 등 (jjwt가 키 길이를 보고 골라 줌) |
+| 클레임 (Claims) | 토큰에 담을 데이터. 예: `{name="Paul", age=23}` |
+| 생성 시간 `iat` | Issued At |
+| 만료 시간 `exp` | Expiration Time |
+
+### 커밋: jjwt 라이브러리 추가, AuthTokenService 및 테스트 추가 (64강)
+
+`build.gradle.kts`
+
+```kotlin
+implementation("io.jsonwebtoken:jjwt-api:0.13.0")       // ★ 우리 코드가 직접 쓰는 API
+runtimeOnly("io.jsonwebtoken:jjwt-impl:0.13.0")         // ★ 실제 구현 (실행 시에만 필요)
+runtimeOnly("io.jsonwebtoken:jjwt-jackson:0.13.0")      // ★ JSON 직렬화를 Jackson으로
+```
+
+`src/main/java/com/back/domain/member/member/service/AuthTokenService.java` (신규, 빈 껍데기)
+
+```java
+@Service
+public class AuthTokenService {
+}
+```
+
+`src/test/java/com/back/domain/member/member/service/AuthTokenServiceTest.java` (신규)
+
+```java
+@SpringBootTest
+@ActiveProfiles("test")
+@Transactional
+public class AuthTokenServiceTest {
+    @Autowired
+    private AuthTokenService authTokenService;
+
+    @Test
+    @DisplayName("authTokenService 서비스가 존재한다.")
+    void t1() {
+        assertThat(authTokenService).isNotNull();          // ★ 빈으로 잘 등록됐는지만 확인
+    }
+}
+```
+
+### 커밋: jjwt로 JWT 생성 테스트 추가 (65강)
+
+```java
+@Test
+@DisplayName("jjwt 최신 방식으로 JWT 생성, {name=\"Paul\", age=23}")
+void t2() {
+    // 토큰 만료기간: 1년
+    long expireMillis = 1000L * 60 * 60 * 24 * 365;
+
+    byte[] keyBytes = "abcdefghijklmnopqrstuvwxyz1234567890abcdefghijklmnopqrstuvwxyz1234567890".getBytes(StandardCharsets.UTF_8);
+    SecretKey secretKey = Keys.hmacShaKeyFor(keyBytes);    // ★ 문자열 → HMAC 서명키
+
+    // 발행 시간과 만료 시간 설정
+    Date issuedAt = new Date();
+    Date expiration = new Date(issuedAt.getTime() + expireMillis);
+
+    String jwt = Jwts.builder()
+            .claims(Map.of("name", "Paul", "age", 23)) // 내용
+            .issuedAt(issuedAt)                         // 생성날짜
+            .expiration(expiration)                     // 만료날짜
+            .signWith(secretKey)                        // 키 서명
+            .compact();                                 // ★ 최종 문자열로
+
+    assertThat(jwt).isNotBlank();
+
+    System.out.println("jwt = " + jwt);
+}
+```
+
+- `Keys.hmacShaKeyFor`는 키가 너무 짧으면(256비트 미만) 예외를 던집니다. 그래서 시크릿 문자열이 깁니다.
+
+**jwt.io에서 확인 (65강)**
+
+출력된 jwt를 `https://jwt.io` 의 Encoded Token에 붙이면:
+
+- Decoded Header: `{"alg": "HS512"}`
+- Decoded Payload: `{"age": 23, "name": "Paul", "iat": ..., "exp": ...}`
+- Secret 칸에 같은 시크릿을 넣으면 **Valid secret** → 이 키로 서명됐고 조작되지 않았다는 뜻
+
+생긴 모양은 `xxxxx.yyyyy.zzzzz`, 즉 **헤더.페이로드.서명** 세 덩어리입니다.
+
+> **JWT는 암호화가 아니라 인코딩(Base64)입니다.**
+> 시크릿 키 없이도 누구나 내용을 읽을 수 있습니다. 그래서 비밀번호 같은 민감 정보는 절대 넣으면 안 됩니다.
+> JWT는 "내용을 숨기는 것"이 아니라 **"이 내용은 서버가 발급한 그대로다"를 증명하는 것**입니다.
+
+### 커밋: Ut.jwt.toString으로 JWT 생성 유틸 추가 (66강)
+
+`src/main/java/com/back/standard/util/Ut.java` (신규)
+
+```java
+package com.back.standard.util;
+
+import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.ClaimsBuilder;
+import io.jsonwebtoken.Jwts;
+import io.jsonwebtoken.security.Keys;
+
+import java.security.Key;
+import java.util.Date;
+import java.util.Map;
+
+public class Ut {
+    public static class jwt {                     // ★ Ut.jwt.xxx() 처럼 부르려고 static 중첩 클래스
+        public static String toString(String secret, int expireSeconds, Map<String, Object> body) {
+            ClaimsBuilder claimsBuilder = Jwts.claims();
+
+            for (Map.Entry<String, Object> entry : body.entrySet()) {
+                claimsBuilder.add(entry.getKey(), entry.getValue());   // ★ Map → Claims
+            }
+
+            Claims claims = claimsBuilder.build();
+
+            Date issuedAt = new Date();
+            Date expiration = new Date(issuedAt.getTime() + 1000L * expireSeconds);   // ★ 초 → 밀리초
+
+            Key secretKey = Keys.hmacShaKeyFor(secret.getBytes());
+
+            String jwt = Jwts.builder()
+                    .claims(claims)
+                    .issuedAt(issuedAt)
+                    .expiration(expiration)
+                    .signWith(secretKey)
+                    .compact();
+
+            return jwt;
+        }
+    }
+}
+```
+
+테스트에서는 시크릿과 만료시간을 필드로 뺐습니다.
+
+```java
+private final int expireSeconds = 60 * 60 * 24 * 365;
+private final String secret = "abcdefghijklmnopqrstuvwxyz1234567890abcdefghijklmnopqrstuvwxyz1234567890";
+
+@Test
+@DisplayName("Ut.jwt.toString 를 통해서 JWT 생성, {name=\"Paul\", age=23}")
+void t3() {
+    String jwt = Ut.jwt.toString(
+            secret,
+            expireSeconds,
+            Map.of("name", "Paul", "age", 23)
+    );
+
+    assertThat(jwt).isNotBlank();
+}
+```
+
+**설계 (65강 설명)**
+
+```
+MemberService  →  AuthTokenService  →  Ut.jwt  →  jjwt 라이브러리
+```
+
+- `AuthTokenService`는 jjwt를 직접 쓰지 않고 `Ut.jwt`만 씁니다. 라이브러리를 바꿔도 `Ut.jwt`만 고치면 됩니다.
+- `AuthTokenService`는 오직 `MemberService`만 사용합니다 (74강에서 강제).
+
+---
+
+## 67~68강: 회원정보가 담긴 액세스 토큰
+
+### 67강: 토큰 안에 회원정보가 있어야 한다 (커밋 없음)
+
+강의 시연에서는 63강의 2단계를 실제로 보여 주려고, 로그인 때 `accessToken` 쿠키에 `"%d, %s, %s".formatted(id, username, name)`(예: `3, user1, 유저1`)을 넣어 보는 시연을 합니다.
+이 값만 있으면 `new Member(3, "user1", "유저1")`을 DB 조회 없이 만들 수 있지만, **아무나 고쳐 쓸 수 있어서** 위조를 막을 수 없습니다. 그래서 JWT(서명)로 만들어야 합니다. 이 시연 코드는 커밋되지 않습니다.
+
+### 커밋: authTokenService.genAccessToken 구현 (68강)
+
+`AuthTokenService`
+
+```java
+@Service
+public class AuthTokenService {
+    public String genAccessToken(Member member) {
+        long id = member.getId();
+        String username = member.getUsername();
+
+        return Ut.jwt.toString(
+                "abcdefghijklmnopqrstuvwxyz1234567890abcdefghijklmnopqrstuvwxyz1234567890",
+                60 * 60 * 24 * 365,
+                Map.of("id", id, "username", username)     // ★ 회원 식별 정보를 토큰에
+        );
+    }
+}
+```
+
+테스트
+
+```java
+@Autowired
+private MemberService memberService;
+
+@Test
+@DisplayName("authTokenService.genAccessToken(member);")
+void t4() {
+    Member memberUser1 = memberService.findByUsername("user1").get();
+
+    String accessToken = authTokenService.genAccessToken(memberUser1);
+
+    assertThat(accessToken).isNotBlank();
+
+    System.out.println("accessToken = " + accessToken);
+}
+```
+
+---
+
+## 69~72강: JWT 검증과 payload 꺼내기
+
+만들기만 해서는 소용이 없습니다. 요청으로 들어온 토큰이 **(1) 우리 키로 서명됐는지, (2) 만료 안 됐는지** 확인하고, **(3) 안의 내용을 꺼낼** 수 있어야 합니다.
+
+### 커밋: JWT 서명 검증 및 payload 추출 테스트 추가 (69강)
+
+```java
+Map<String, Object> payload = Map.of(
+        "name", "Paul",
+        "age", 23
+);
+
+String jwt = Jwts.builder()
+        .claims(payload)
+        ...
+        .compact();
+
+// 키가 유효한지 테스트
+Claims claims = Jwts.parser()
+        .verifyWith(secretKey)            // ★ 이 키로 검증하겠다
+        .build()
+        .parseSignedClaims(jwt)           // ★ 서명이 틀리거나 만료됐으면 여기서 예외
+        .getPayload();                    // ★ 통과하면 내용(Claims)
+
+Map<String, Object> parsedPayload = new LinkedHashMap<>(claims);
+
+assertThat(parsedPayload)
+        .containsAllEntriesOf(payload);   // ★ 넣은 값이 그대로 나오는지 (iat, exp는 추가로 들어 있음)
+```
+
+### 커밋: Ut.jwt.isValid 구현 (70강)
+
+```java
+public static boolean isValid(String secret, String jwtStr) {
+    SecretKey secretKey = Keys.hmacShaKeyFor(secret.getBytes());
+
+    try {
+        Jwts.parser()
+                .verifyWith(secretKey)
+                .build()
+                .parseSignedClaims(jwtStr);
+    } catch (Exception e) {               // ★ 위조, 만료, 형식 오류 → 전부 false
+        return false;
+    }
+
+    return true;
+}
+```
+
+### 커밋: Ut.jwt.payload 구현 (71강)
+
+```java
+public static Map<String, Object> payload(String secret, String jwtStr) {
+    SecretKey secretKey = Keys.hmacShaKeyFor(secret.getBytes());
+
+    try {
+        return new LinkedHashMap<>(       // ★ Claims → 일반 Map
+                Jwts.parser()
+                        .verifyWith(secretKey)
+                        .build()
+                        .parseSignedClaims(jwtStr)
+                        .getPayload()
+        );
+    } catch (Exception e) {
+        return null;                      // ★ 유효하지 않으면 null
+    }
+}
+```
+
+테스트
+
+```java
+assertThat(Ut.jwt.isValid(secret, jwt)).isTrue();
+
+Map<String, Object> parsedPayload = Ut.jwt.payload(secret, jwt);
+assertThat(parsedPayload).containsAllEntriesOf(payload);
+```
+
+### 커밋: authTokenService.payload 구현 (72강)
+
+```java
+@Service
+public class AuthTokenService {
+    private final int expireSeconds = 60 * 60 * 24 * 365;     // ★ 하드코딩 값을 필드로
+    private final String secret = "abcdefghijklmnopqrstuvwxyz1234567890abcdefghijklmnopqrstuvwxyz1234567890";
+
+    public String genAccessToken(Member member) { ... secret, expireSeconds ... }
+
+    public Map<String, Object> payload(String accessToken) {
+        Map<String, Object> parsedPayload = Ut.jwt.payload(secret, accessToken);
+
+        if (parsedPayload == null) return null;
+
+        int id = (int) parsedPayload.get("id");                // ★ 필요한 것만 골라서
+        String username = (String) parsedPayload.get("username");
+
+        return Map.of("id", id, "username", username);         // ★ iat, exp 같은 건 빼고 돌려줌
+    }
+}
+```
+
+- `id`를 `long`으로 넣었는데 `(int)`로 꺼냅니다. JSON에는 숫자 타입 구분이 없어서, 파싱할 때 작은 수는 `Integer`가 됩니다.
+
+---
+
+## 73강: 시크릿 키와 만료기간을 설정파일로
+
+### 커밋: JWT 시크릿키와 만료기간을 설정파일에서 관리
+
+`src/main/resources/application.yaml`
+
+```yaml
+custom:
+  jwt:
+    secretKey: abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789
+  accessToken:
+    expirationSeconds: "#{60*20}"     # ★ SpEL 식, 20분
+```
+
+`AuthTokenService` (테스트도 똑같이)
+
+```java
+@Value("${custom.accessToken.expirationSeconds}")   // ★ 설정파일 값 주입
+private int expireSeconds;
+
+@Value("${custom.jwt.secretKey}")
+private String secret;
+```
+
+- 만료가 1년에서 **20분**으로 줄었습니다. 액세스 토큰은 폐기할 수 없으니 짧게 둡니다 (60강 표).
+- 코드를 안 고치고 환경별로 값만 바꿀 수 있습니다.
+
+> 이 리포는 연습용이라 시크릿 키가 그대로 커밋돼 있습니다.
+> 실제 서비스라면 시크릿은 git에 안 올라가는 파일(`.gitignore`)이나 환경변수(`${JWT_SECRET}`)로 넣어야 합니다.
+> 키가 새면 누구나 진짜 같은 토큰을 만들 수 있습니다.
+
+---
+
+## 74~75강: 로그인 때 발급, 인증에 우선 사용
+
+### 커밋: 로그인 시 accessToken 발급 테스트 케이스 추가 (74강)
+
+로그인 테스트에 추가된 검증
+
+```java
+.andExpect(jsonPath("$.data.accessToken").isNotEmpty())          // ★ 응답 바디에 accessToken
+...
+Cookie accessTokenCookie = result.getResponse().getCookie("accessToken");
+assertThat(accessTokenCookie.getValue()).isNotBlank();            // ★ 쿠키로도 발급
+assertThat(accessTokenCookie.getPath()).isEqualTo("/");
+```
+
+로그아웃 테스트에 추가된 검증: `accessToken` 쿠키도 값이 비고 `MaxAge 0`.
+
+### 커밋: 로그인 시 accessToken 발급 및 쿠키 저장 (74강)
+
+`ApiV1MemberController`
+
+```java
+public record MemberLoginResBody(
+        MemberDto item,
+        String apiKey,
+        String accessToken                          // ★ 응답에 추가
+) {
+}
+
+public RsData<MemberLoginResBody> login(...) {
+    ...
+    if (!member.getPassword().equals(reqBody.password()))
+        throw new ServiceException("401-2", "비밀번호가 일치하지 않습니다.");
+
+    String accessToken = memberService.genAccessToken(member);   // ★ MemberService를 통해 발급
+
+    rq.setCookie("apiKey", member.getApiKey());
+    rq.setCookie("accessToken", accessToken);                    // ★ 쿠키도 2개
+
+    return new RsData<>(
+            "200-1",
+            "%s님 환영합니다.".formatted(member.getName()),
+            new MemberLoginResBody(
+                    new MemberDto(member),
+                    member.getApiKey(),
+                    accessToken
+            )
+    );
+}
+
+@DeleteMapping("/logout")
+public RsData<Void> logout() {
+    rq.deleteCookie("apiKey");
+    rq.deleteCookie("accessToken");                              // ★ 둘 다 삭제
+    ...
+}
+```
+
+`MemberService`
+
+```java
+private final AuthTokenService authTokenService;     // ★ 주입
+
+public String genAccessToken(Member member) {
+    return authTokenService.genAccessToken(member);  // ★ 위임만
+}
+```
+
+`AuthTokenService`
+
+```java
+String genAccessToken(Member member) { ... }          // ★ public 제거 → 같은 패키지(service)에서만 호출 가능
+Map<String, Object> payload(String accessToken) { ... }
+```
+
+**왜 AuthTokenService를 숨기나 (75강 설명)**
+
+- 꼭 이렇게 해야 하는 건 아닙니다.
+- 다른 클래스가 `AuthTokenService`의 존재를 알 필요가 없게 해서 **전체 복잡도를 낮추려는** 겁니다. 이미 다들 아는 `MemberService` 하나로 통합합니다.
+- 그렇다고 기능을 전부 `MemberService`로 옮기면 **단일 책임 원칙**에 어긋나고 `MemberService`가 너무 커집니다.
+- 그래서 **구현은 분리하고, 입구는 `MemberService` 하나**로 둡니다. `public`을 지워서 다른 패키지에서는 아예 못 부르게 막습니다.
+
+### 커밋: Rq.getActor에서 accessToken을 우선 사용 (75강)
+
+규칙: **apiKey는 필수, accessToken은 선택.**
+
+`MemberService`
+
+```java
+public Map<String, Object> payload(String accessToken) {
+    return authTokenService.payload(accessToken);
+}
+
+public Optional<Member> findById(int id) {
+    return memberRepository.findById(id);
+}
+```
+
+`Rq`
+
+```java
+public Member getActor() {
+    String apiKey;
+    String accessToken;
+
+    String headerAuthorization = getHeader("Authorization", "");
+
+    if (!headerAuthorization.isBlank()) {
+        if (!headerAuthorization.startsWith("Bearer "))
+            throw new ServiceException("401-2", "Authorization 헤더가 Bearer 형식이 아닙니다.");
+
+        String[] headerAuthorizationBits = headerAuthorization.split(" ", 3);   // ★ "Bearer apiKey accessToken"
+
+        apiKey = headerAuthorizationBits[1];
+        accessToken = headerAuthorizationBits.length == 3 ? headerAuthorizationBits[2] : "";   // ★ 없으면 빈 값
+    } else {
+        apiKey = getCookieValue("apiKey", "");
+        accessToken = getCookieValue("accessToken", "");                       // ★ 쿠키에서도
+    }
+
+    if (apiKey.isBlank())
+        throw new ServiceException("401-1", "로그인 후 이용해주세요.");
+
+    Member member = null;
+
+    if (!accessToken.isBlank()) {                                    // ★ 1순위: accessToken
+        Map<String, Object> payload = memberService.payload(accessToken);
+
+        if (payload != null) {                                       // ★ 서명 OK + 만료 안 됨
+            int id = (int) payload.get("id");
+            member = memberService.findById(id) // 임시코드, 추후 DB 조회 없이 회원객체 생성할 예정
+                    .orElse(null);
+        }
+    }
+
+    if (member == null) {                                            // ★ 2순위: apiKey (토큰이 없거나, 만료/위조)
+        member = memberService
+                .findByApiKey(apiKey)
+                .orElseThrow(() -> new ServiceException("401-3", "API 키가 유효하지 않습니다."));
+    }
+
+    return member;
+}
+```
+
+| 상황 | 결과 |
+|---|---|
+| apiKey 없음 | 401-1 |
+| accessToken 유효 | 토큰의 id로 회원 (아직은 `findById` 조회) |
+| accessToken 없음 / 만료 / 위조 | apiKey로 회원 조회 |
+| 위 경우에서 apiKey도 틀림 | 401-3 |
+
+- 아직은 accessToken이 유효해도 `findById`로 DB를 조회합니다. 주석대로 **임시 코드**이고, 나중에 payload 값으로 `new Member(...)`를 만들어서 DB 조회를 없앱니다.
+- 헤더 형식 `Bearer {apiKey} {accessToken}`은 이 강의만의 방식입니다. 표준은 `Bearer` 뒤에 토큰 하나입니다.
+
+### Postman 설정 (75강)
+
+- 콜렉션 **Authorization** 탭 → Auth Type `Bearer Token`, Token에 `{{apiKey}} {{accessToken}}`
+- 로그인 요청 **Scripts → Post-response**: 응답이 200일 때 `body.data.apiKey`, `body.data.accessToken`을 꺼내서 `pm.collectionVariables.set(...)`으로 저장
+  - 이후 모든 요청 헤더가 자동으로 `Authorization: Bearer user1 eyJhbGciOi...`가 됩니다.
+
+---
+
+## 53~75강 정리
+
+| 문제 | 해결 |
+|---|---|
+| 서버를 다시 켤 때마다 apiKey가 바뀌어서 테스트가 번거롭다 | 53강: 샘플 회원은 apiKey = username |
+| 그걸 운영에서 하면 위험하다 | 54강: `AppConfig.isNotProd()`일 때만 |
+| HttpOnly 쿠키는 JS로 못 지운다 | 55강: `DELETE /logout` → 서버가 `Max-Age=0` 쿠키 |
+| Swagger에서 헤더 인증을 테스트하고 싶다 | 57강: `@SecurityScheme` + `@SecurityRequirement` |
+| 쿠키 만드는 코드가 두 군데 | 59강: `deleteCookie` = `setCookie(name, null)` |
+| 요청마다 apiKey로 DB 조회 | 60~63강: 서명으로 스스로 검증하는 JWT |
+| JWT 만들기·검증·내용 꺼내기 | 64~72강: `Ut.jwt.toString / isValid / payload` |
+| 시크릿, 만료기간이 코드에 박혀 있다 | 73강: `application.yaml` + `@Value` |
+| 토큰을 실제로 쓰기 | 74~75강: 로그인 때 발급, `getActor`에서 우선 사용 |
+
+**apiKey vs accessToken**
+
+| | apiKey | accessToken (JWT) |
+|---|---|---|
+| 정체 | 랜덤 UUID | 회원정보 + 만료시간 + 서명 |
+| 검증 | DB 조회 | 시크릿 키로 서명 확인 (DB 불필요) |
+| 수명 | 사실상 영구 | 20분 |
+| 강제 무효화 | DB에서 바꾸면 끝 | 불가능, 만료까지 기다림 |
+| 역할 | 리프레시 토큰 (필수) | 빠른 인증 (선택) |
+
+**75강 시점에 남은 숙제**
+
+1. accessToken이 유효해도 아직 `findById`로 DB를 조회함 → payload로 `Member`를 직접 만들기
+2. accessToken이 만료되면 apiKey로 인증은 되지만 **새 토큰을 주지 않음** → 자동 재발급
+3. 로그아웃해도 이미 복사된 JWT는 만료 전까지 유효 → 짧은 수명으로 피해를 줄이는 중
