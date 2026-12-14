@@ -1,6 +1,6 @@
 # p-14181-catchup
 
-스프링부트 인증·인가 강의(1부 API KEY, 2부 HttpOnly 쿠키, 3부 Access Token(JWT)) **1강 ~ 75강**을 직접 따라 구현한 리포지터리입니다.
+스프링부트 인증·인가 강의(1부 API KEY, 2부 HttpOnly 쿠키, 3부 Access Token(JWT), 4부 스프링 시큐리티) **1강 ~ 112강**을 직접 따라 구현한 리포지터리입니다.
 
 - 1~17강: 글 작성 API를 `apiKey`로 인증하는 단계까지
 - 18~24강: 회원가입·로그인 API를 만들고, 로그인으로 받은 `apiKey`를 `Authorization` 헤더에 담아 보내는 단계까지
@@ -8,6 +8,8 @@
 - 35~52강: 권한 체크를 엔티티로 옮기고 테스트 보강, 내 정보 API, 로그인 시 **HttpOnly 쿠키**로 apiKey 발급, 헤더·쿠키 둘 다로 인증
 - 53~59강: 개발용 apiKey 고정(`AppConfig`), 로그아웃(쿠키 삭제), Swagger 문서에서 로그인
 - 60~75강: **JWT 액세스 토큰** 도입. 만들고(`Ut.jwt.toString`), 검증하고(`isValid`), 내용 꺼내고(`payload`), 로그인 때 발급해서 인증에 우선 사용
+- 76~89강: 토큰만으로 `Member`를 만들어 **DB 조회 0번** 인증, claims에 name 추가, 만료된 accessToken을 apiKey로 **자동 재발급**
+- 90~112강: 관리자 API, **스프링 시큐리티** 도입, 비밀번호 BCrypt 암호화, **커스텀 인증 필터**에서 apiKey/JWT 인증과 입구컷
 
 ## 목차
 
@@ -47,6 +49,22 @@
 - [73강: 시크릿 키와 만료기간을 설정파일로](#73강-시크릿-키와-만료기간을-설정파일로)
 - [74~75강: 로그인 때 발급, 인증에 우선 사용](#7475강-로그인-때-발급-인증에-우선-사용)
 - [53~75강 정리](#5375강-정리)
+- [76~80강: JWT 정리, 탈취와 만료, 리프레시 토큰](#7680강-jwt-정리-탈취와-만료-리프레시-토큰)
+- [81강: apiKey가 틀려도 accessToken이 맞으면 성공](#81강-apikey가-틀려도-accesstoken이-맞으면-성공)
+- [82~84강: 토큰만으로 Member 만들기 (findById 제거)](#8284강-토큰만으로-member-만들기-findbyid-제거)
+- [85~87강: 토큰에 name 추가, 내 정보는 DB에서](#8587강-토큰에-name-추가-내-정보는-db에서)
+- [88~89강: 만료된 accessToken 자동 재발급](#8889강-만료된-accesstoken-자동-재발급)
+- [76~89강 정리](#7689강-정리)
+- [90강: 관리자용 회원 다건조회](#90강-관리자용-회원-다건조회)
+- [91~92강: 내 정보 응답 간소화, 관리자용 회원 단건조회](#9192강-내-정보-응답-간소화-관리자용-회원-단건조회)
+- [93~94강: 관리자 권한 체크, 관리자용 글 통계](#9394강-관리자-권한-체크-관리자용-글-통계)
+- [95~99강: 스프링 시큐리티 도입](#9599강-스프링-시큐리티-도입)
+- [100~103강: 필터와 시큐리티의 작동 방식](#100103강-필터와-시큐리티의-작동-방식)
+- [104강: 비밀번호 암호화](#104강-비밀번호-암호화)
+- [105~107강: 커스텀 필터 추가와 실험](#105107강-커스텀-필터-추가와-실험)
+- [108~109강: 필터에서 인증정보 얻기, 순환참조](#108109강-필터에서-인증정보-얻기-순환참조)
+- [110~112강: 필터에서 인증하고 입구컷](#110112강-필터에서-인증하고-입구컷)
+- [90~112강 정리](#90112강-정리)
 
 ---
 
@@ -1880,3 +1898,1246 @@ public Member getActor() {
 1. accessToken이 유효해도 아직 `findById`로 DB를 조회함 → payload로 `Member`를 직접 만들기
 2. accessToken이 만료되면 apiKey로 인증은 되지만 **새 토큰을 주지 않음** → 자동 재발급
 3. 로그아웃해도 이미 복사된 JWT는 만료 전까지 유효 → 짧은 수명으로 피해를 줄이는 중
+
+---
+
+## 76~80강: JWT 정리, 탈취와 만료, 리프레시 토큰
+
+이 구간은 **커밋 없이 개념만** 다룹니다. 이후 81~89강 코드의 이유가 전부 여기 있습니다.
+
+### 76강: 여태까지 JWT 정리
+
+| 용어 | 뜻 |
+|---|---|
+| 정보 | `{"id": 1, "username": "user2"}` |
+| 서명 | 정보 + 시크릿 키로 만든 위조방지 코드 |
+| JWT (accessToken) | `base64(정보 + 서명)` |
+| JWT 인증 | JWT를 시크릿 키로 검증 |
+
+JWT 인증 결과는 3가지입니다.
+
+| 결과 | 의미 |
+|---|---|
+| 성공 | payload(`id`, `username`)를 **믿어도 됨**. 우리 시크릿 키로 만든 토큰이니까 |
+| 실패 1 | 우리 시크릿 키로 만든 게 아님 = **위조** |
+| 실패 2 | 만료시간이 지남 = **만료** |
+
+### 77강: 탈취당하면 답이 없다 → 만료기간을 짧게
+
+- 토큰을 만료 전에 강제로 막으려면 **블랙리스트**(못 쓰는 토큰 목록)가 필요합니다.
+- 그런데 블랙리스트는 매 요청마다 DB에서 확인해야 합니다. 그러면 JWT의 가장 큰 장점인 **"DB 없이 빠른 인증"**이 사라집니다.
+- 그래서 보통은 폐기 기능을 포기하고, **만료시간을 짧게** 잡아서 자연스럽게 못 쓰게 만듭니다.
+
+### 78강: 리프레시 토큰이 필요한 이유
+
+- 수명이 짧은 토큰이 만료될 때마다 다시 로그인하면 너무 불편합니다.
+- 그래서 수명이 긴 **리프레시 토큰**을 따로 줍니다. 엑세스 토큰이 만료되면 리프레시 토큰으로 새 엑세스 토큰을 받습니다.
+- 이 강의에서는 **`apiKey`가 리프레시 토큰 역할**을 합니다.
+
+**계산 문제** (엑세스 5분, 리프레시 20분, 1초에 1번 요청, 0분 0초 로그인)
+
+| 질문 | 답 |
+|---|---|
+| 리프레시 토큰 사용 횟수 | **4번** (5분, 10분, 15분, 20분) |
+| 최대 로그인 유지 시간 | **25분** (20분에 받은 엑세스 토큰이 5분 더 감) |
+| 엑세스 토큰 사용 횟수 | **1,500번** (25분 × 60초) |
+
+1,500번 중 DB를 본 건 리프레시 4번뿐입니다. 이게 JWT를 쓰는 이유입니다.
+
+### 79강: 리프레시 토큰 효율적으로 쓰기 (정석 vs 강사 방식)
+
+| 구분 | 정석 | 강사 방식 (이 강의) |
+|---|---|---|
+| 저장 위치 | 클라이언트 + 서버(DB) | 클라이언트 + 서버(DB) |
+| 만료기간 | 있음 | **없음** (무한) |
+| 갱신 | 엑세스 갱신 때 리프레시도 갱신 | **엑세스만 갱신** |
+| 동시 요청 | 여러 요청이 동시에 갱신하면 꼬일 수 있음 | 안 꼬임 |
+| 보안 | 더 좋음 | 적당 (실무에서 충분) |
+| 코딩 난이도 | 어려움 | 쉬움 |
+
+### 80강: 엑세스 토큰을 최대한 많이 쓰자
+
+| 구분 | 엑세스 토큰 | 리프레시 토큰 (apiKey) |
+|---|---|---|
+| 갱신 | 만료되면 갱신 | 없음 |
+| 저장 | 클라이언트 | 서버(DB) + 클라이언트 |
+| 속도 | **매우 빠름** (DB 없음, 나노초) | 느림 (DB 조회, 밀리초) |
+
+---
+
+## 81강: apiKey가 틀려도 accessToken이 맞으면 성공
+
+### 커밋: apiKey가 틀려도 accessToken이 유효하면 요청이 성공하는 테스트 추가 (81강)
+
+`ApiV1PostControllerTest`
+
+```java
+@Test
+@DisplayName("글 쓰기, with wrong apiKey, with valid accessToken")
+void t14() throws Exception {
+    Member actor = memberService.findByUsername("user1").get();
+    String actorAccessToken = memberService.genAccessToken(actor);
+
+    ResultActions resultActions = mvc
+            .perform(
+                    post("/api/v1/posts")
+                            .header("Authorization", "Bearer wrong-api-key " + actorAccessToken)   // ★ apiKey는 엉터리
+                            ...
+            );
+
+    resultActions
+            .andExpect(status().isCreated());                // ★ 그래도 성공
+}
+
+@Test
+@DisplayName("글 쓰기, with wrong apiKey cookie, with valid accessToken cookie")
+void t15() throws Exception {
+    ...
+            .cookie(
+                    new Cookie("apiKey", "wrong-api-key"),               // ★ 쿠키 방식도 똑같이
+                    new Cookie("accessToken", actorAccessToken)
+            )
+    ...
+}
+```
+
+- 75강 `getActor`는 accessToken이 유효하면 **apiKey를 쳐다보지도 않습니다**. apiKey는 "비어 있지 않은지"만 확인합니다.
+- 버그가 아니라 의도입니다. accessToken이 유효하면 그걸로 끝내야 DB를 안 봅니다.
+
+---
+
+## 82~84강: 토큰만으로 Member 만들기 (findById 제거)
+
+### 82강: 아직 findById를 쓰고 있다
+
+75강 `getActor`의 이 부분입니다.
+
+```java
+member = memberService.findById(id) // 임시코드, 추후 DB 조회 없이 회원객체 생성할 예정
+        .orElse(null);
+```
+
+토큰이 유효해도 결국 DB를 조회하니, JWT를 쓰는 의미가 없습니다.
+
+### 83강: 트랜잭션과 영속성 컨텍스트
+
+- **트랜잭션**: "이 작업을 한 번에 처리한다"는 약속. 중간에 실패하면 처음으로 되돌립니다.
+- **영속성 컨텍스트**: 엔티티를 잠깐 기억해 두는 공간(1차 캐시, 변경 감지).
+- 트랜잭션이 시작되면 영속성 컨텍스트도 생기고, 끝나면 같이 사라집니다.
+- 트랜잭션이 **중첩되어도 가장 바깥쪽 트랜잭션 하나만** 작동합니다.
+
+그래서 `new Member(...)`로 만든 객체는 영속성 컨텍스트가 모르는 객체입니다. 이 객체는 **"누가 요청했는지" 식별용**으로만 씁니다.
+
+### 커밋: accessToken으로부터 Member를 직접 생성하여 DB 조회 없이 인증 처리 (84강)
+
+`Member`
+
+```java
+public Member(int id, String username) {    // ★ 토큰 정보만으로 만드는 생성자
+    this.id = id;
+    this.username = username;
+}
+```
+
+`BaseEntity`
+
+```java
+protected int id;                           // ★ private → protected (자식이 id를 넣을 수 있게)
+```
+
+`Rq.getActor`
+
+```java
+if (payload != null) {
+    int id = (int) payload.get("id");
+    String username = (String) payload.get("username");
+
+    member = new Member(id, username);      // ★ findById 대신 직접 생성 → DB 조회 0번
+}
+```
+
+### 커밋: Member가 부모의 id를 setId 메서드로 다루도록 수정 (84강)
+
+```java
+// BaseEntity
+@Setter(PROTECTED)                          // ★ protected 필드 대신 protected setter
+private int id;
+
+// Member
+public Member(int id, String username) {
+    setId(id);                              // ★ 부모 필드를 직접 건드리지 않음
+    this.username = username;
+}
+```
+
+- 필드를 `protected`로 열면 자식이 아무렇게나 값을 바꿀 수 있습니다.
+- 필드는 `private`으로 두고 **setter만 자식에게 열어** 주는 게 더 안전합니다.
+
+---
+
+## 85~87강: 토큰에 name 추가, 내 정보는 DB에서
+
+### 커밋: 글 작성 응답의 작성자 이름을 위해 findById로 회원 조회 (85강)
+
+84강 이후 문제가 생겼습니다. 토큰으로 만든 `Member`에는 **이름이 없어서** 글 작성 응답의 `authorName`이 비게 됩니다.
+
+`ApiV1PostController.write`
+
+```java
+private final MemberService memberService;
+
+Member actor = memberService.findById(rq.getActor().getId()).get();   // ★ 이름 때문에 다시 DB 조회
+```
+
+**쿠키에 토큰을 담을 때 claims를 많이 넣으면 안 좋은 이유 (85강)**
+
+- claims가 많아지면 토큰이 커집니다.
+- 쿠키는 **모든 요청에 자동으로** 실려 갑니다. 그래서 요청마다 데이터 양이 늘어납니다.
+- 꼭 필요한 정보만 넣는 게 좋습니다.
+
+### 커밋: accessToken payload에 name 포함 테스트 추가 (86강)
+
+`AuthTokenServiceTest`
+
+```java
+"username", memberUser1.getUsername(),
+"name", memberUser1.getName()               // ★ payload에 name도 있어야 함
+```
+
+### 커밋: accessToken claims에 name 추가 (86강)
+
+`AuthTokenService`
+
+```java
+String name = member.getName();
+
+Map.of("id", id, "username", username, "name", name)     // ★ 발급할 때 name 포함
+...
+String name = (String) parsedPayload.get("name");
+return Map.of("id", id, "username", username, "name", name);   // ★ 꺼낼 때도 name
+```
+
+### 커밋: Rq.getActor에서 name 사용, 글 작성 API는 getActor만 사용 (86강)
+
+```java
+// Member
+public Member(int id, String username, String name) {
+    setId(id);
+    this.username = username;
+    setName(name);                          // ★ name까지
+}
+
+public void setName(String name) {
+    this.nickname = name;                   // ★ 필드명은 nickname, 외부에는 name
+}
+
+// Rq.getActor
+String name = (String) payload.get("name");
+member = new Member(id, username, name);
+
+// ApiV1PostController.write
+Member actor = rq.getActor();               // ★ 다시 getActor만. findById 제거
+```
+
+**claims는 name까지가 가성비가 좋다. 하지만 쿼리를 줄이는 데 집착하지는 말자 (86강)**
+
+- 정보 표현과 쿼리 횟수 줄이기가 충돌하면 **무조건 정보 표현**을 따릅니다.
+- 정보 표현은 클라이언트(프론트 개발자)와의 약속입니다. 쿼리가 많아진다고 거절하면 안 됩니다.
+- 쿼리가 여러 번 실행되는 것 자체는 문제가 아니고, 각 쿼리를 최적화하면 됩니다.
+
+### 커밋: 내 정보 조회는 최신성을 위해 DB에서 회원 조회 (87강)
+
+`ApiV1MemberController.me`
+
+```java
+Member actor = memberService.findById(rq.getActor().getId()).get();   // ★ 여기는 일부러 DB 조회
+```
+
+- JWT 안의 이름은 **발급 시점**의 이름입니다. 그 사이 이름을 바꿨어도 토큰 안에는 옛날 이름이 남아 있습니다.
+- 내 정보 조회처럼 **최신 값이 보장되어야 하는 곳은 JWT를 믿지 말고 DB를 조회**합니다.
+
+---
+
+## 88~89강: 만료된 accessToken 자동 재발급
+
+### 커밋: accessToken 재발급 테스트 케이스 추가 (88강)
+
+`ApiV1MemberControllerTest`
+
+```java
+@Test
+@DisplayName("엑세스 토큰이 만료되었거나 유효하지 않다면 apiKey를 통해서 재발급")
+void t7() throws Exception {
+    Member actor = memberService.findByUsername("user1").get();
+    String actorApiKey = actor.getApiKey();
+
+    ResultActions resultActions = mvc
+            .perform(
+                    get("/api/v1/members/me")
+                            .header("Authorization", "Bearer " + actorApiKey + " wrong-access-token")   // ★ 토큰은 엉터리
+            );
+
+    resultActions
+            .andExpect(status().isOk())                                          // ★ apiKey로 인증 성공
+            .andExpect(header().string("Authorization", not(blankOrNullString())))   // ★ 응답 헤더에 새 토큰
+            .andExpect(
+                    result -> {
+                        Cookie accessTokenCookie = result.getResponse().getCookie("accessToken");
+                        assertThat(accessTokenCookie.getValue()).isNotBlank();   // ★ 쿠키로도 새 토큰
+                        assertThat(accessTokenCookie.isHttpOnly()).isTrue();
+
+                        String headerAuthorization = result.getResponse().getHeader("Authorization");
+                        assertThat(headerAuthorization).isEqualTo(accessTokenCookie.getValue());   // ★ 둘이 같은 토큰
+                    }
+            );
+}
+```
+
+### 커밋: accessToken이 유효하지 않으면 apiKey로 재발급하여 응답에 실어줌 (88강)
+
+`Rq.getActor`
+
+```java
+Member member = null;
+boolean isAccessTokenExists = !accessToken.isBlank();     // ★ 토큰을 보냈나
+boolean isAccessTokenValid = false;                         // ★ 보낸 토큰이 유효한가
+
+if (isAccessTokenExists) {
+    Map<String, Object> payload = memberService.payload(accessToken);
+
+    if (payload != null) {
+        ...
+        member = new Member(id, username, name);
+        isAccessTokenValid = true;
+    }
+}
+
+if (member == null) {
+    member = memberService
+            .findByApiKey(apiKey)                           // ★ 토큰이 없거나 무효 → apiKey로 DB 조회
+            .orElseThrow(() -> new ServiceException("401-3", "API 키가 유효하지 않습니다."));
+}
+
+if (isAccessTokenExists && !isAccessTokenValid) {           // ★ 보냈는데 무효(만료/위조)일 때만
+    String actorAccessToken = memberService.genAccessToken(member);
+
+    setCookie("accessToken", actorAccessToken);             // ★ 쿠키 방식 클라이언트용
+    setHeader("Authorization", actorAccessToken);           // ★ 헤더 방식 클라이언트용
+}
+
+return member;
+```
+
+```java
+private void setHeader(String name, String value) {
+    if (value == null) value = "";
+
+    if (value.isBlank()) {
+        resp.setHeader(name, "");
+    } else {
+        resp.setHeader(name, value);
+    }
+}
+```
+
+| 요청 | 인증 | 응답에 새 토큰 |
+|---|---|---|
+| 토큰 유효 | 토큰으로 (DB 0번) | 없음 |
+| 토큰 만료/위조 + apiKey 맞음 | apiKey로 (DB 1번) | **있음** |
+| 토큰 없음 + apiKey 맞음 | apiKey로 (DB 1번) | 없음 (토큰을 원래 안 쓰는 클라이언트) |
+| apiKey 틀림 (토큰도 무효) | 401-3 | - |
+
+### Postman 설정 (88강)
+
+콜렉션 **Scripts → Post-response(After response)**: 응답 헤더에 새 토큰이 오면 콜렉션 변수 `accessToken`을 교체합니다.
+
+```js
+// ✅ 응답 헤더에서 Authorization 추출
+const accessToken = pm.response.headers.get("Authorization");
+
+// ✅ Authorization 헤더가 없으면 종료
+if (!accessToken) {
+    return;
+}
+
+// ✅ 컬렉션 변수 저장
+pm.collectionVariables.set("accessToken", accessToken);
+
+console.log(`accessToken 교체 : ${accessToken}`);
+```
+
+> 콜렉션 Post-response에 75강 로그인 스크립트(200이 아니면 return, `const accessToken` 선언)가 이미 있다면, 위 코드를 그대로 아래에 붙이면 안 됩니다. 글 작성은 201이라 위에서 return되고, `const accessToken`이 중복 선언됩니다. **맨 위에** `{ }`로 감싸고 변수명을 바꿔서 넣고, `return` 대신 `if`로 처리하면 됩니다.
+
+### 토큰 갱신을 어디서 하나 (88강)
+
+| 방식 | 하는 일 | 평가 |
+|---|---|---|
+| 프론트에서 갱신 | 요청 → 401이면 apiKey로 재발급 API 호출 → 원래 요청 재시도 | 매 요청마다 만료 대비 + retry 로직. **굉장히 불편** |
+| 백 v1: `Authorization` 헤더 | 매 요청 `Bearer {apiKey} {accessToken}`, 응답 헤더에 새 토큰 오면 프론트가 교체 | 요청이 만료로 실패하지 않음. 헤더를 직접 붙이는 건 살짝 불편 |
+| 백 v2: 쿠키 | 쿠키가 알아서 따라가고, 새 토큰은 `Set-Cookie`로 자동 교체 | 프론트가 할 게 없음. localStorage에 안 두니 **안전하고 편함** |
+
+```js
+// 백 v2: 프론트는 이것만 하면 됨
+let response = await fetch("http://localhost:8080/api/v1/posts/1", {
+  credentials: "include", // 백과 프론트 도메인이 다를 때도 쿠키가 전송되도록
+});
+```
+
+### 커밋: 테스트를 위해 accessToken 만료기간을 10초로 줄임 (89강)
+
+`application.yaml`
+
+```yaml
+custom:
+  accessToken:
+    expirationSeconds: "#{10}"      # ★ 20분 → 10초
+```
+
+**확인 방법 (Postman)**
+
+1. 서버 재시작 → 로그인 (apiKey, accessToken 변수 저장)
+2. **10초 넘게** 기다림
+3. `POST 작성` Send → `201 Created`
+4. 응답 **Headers** 탭에 `Set-Cookie: accessToken=eyJ...`와 `Authorization: eyJ...` 두 줄이 보이면 재발급 성공
+5. Console에 `accessToken 교체 : ...` 로그
+
+10초가 지나기 전에 보내면 토큰이 아직 유효해서 `Authorization` 헤더가 **안 나옵니다**. 정상입니다.
+
+### 커밋: accessToken 만료기간을 다시 20분으로 늘림 (89강)
+
+```yaml
+    expirationSeconds: "#{60*20}"   # ★ 원상복구
+```
+
+---
+
+## 76~89강 정리
+
+| 75강 시점 숙제 | 해결 |
+|---|---|
+| 토큰이 유효해도 `findById`로 DB 조회 | 84강: payload로 `new Member(id, username)` |
+| 토큰 Member에 이름이 없음 | 86강: claims에 `name` 추가 |
+| 만료되면 새 토큰을 안 줌 | 88강: apiKey로 인증 후 `Set-Cookie` + `Authorization` 헤더로 재발급 |
+| 탈취된 토큰을 못 막음 | 77강: 블랙리스트 대신 **짧은 수명**으로 타협 |
+
+**DB를 언제 보나 (89강 시점)**
+
+| 상황 | DB 조회 |
+|---|---|
+| 일반 요청, 토큰 유효 | **0번** |
+| 토큰 만료 → 재발급 | 1번 (apiKey) |
+| 내 정보 조회 | 1번 (최신성이 필요해서 일부러) |
+| 글 작성 응답의 작성자 이름 | 0번 (토큰의 name) |
+
+---
+
+## 90강: 관리자용 회원 다건조회
+
+### 커밋: 관리자용 회원 다건조회 API 구현 (90강)
+
+`ApiV1AdmMemberController` (새 파일)
+
+```java
+@RestController
+@RequestMapping("/api/v1/adm/members")       // ★ 관리자용은 /adm/
+@RequiredArgsConstructor
+@Tag(name = "ApiV1AdmMemberController", description = "관리자용 API 회원 컨트롤러")
+@SecurityRequirement(name = "bearerAuth")
+public class ApiV1AdmMemberController {
+    private final MemberService memberService;
+
+    @GetMapping
+    @Transactional(readOnly = true)
+    public List<MemberDto> getItems() {
+        List<Member> members = memberService.findAll();
+
+        return members.stream()
+                .map(MemberDto::new)
+                .toList();
+    }
+}
+```
+
+`MemberService`
+
+```java
+public List<Member> findAll() {
+    return memberRepository.findAll();
+}
+```
+
+### 커밋: username을 포함한 MemberWithUsernameDto 추가 (90강)
+
+```java
+public record MemberWithUsernameDto(
+        int id,
+        LocalDateTime createDate,
+        LocalDateTime modifyDate,
+        String username,                     // ★ MemberDto에 username만 추가
+        String name
+) {
+    public MemberWithUsernameDto(Member member) {
+        this(
+                member.getId(),
+                member.getCreateDate(),
+                member.getModifyDate(),
+                member.getUsername(),
+                member.getName()
+        );
+    }
+}
+```
+
+- `MemberDto`는 글 작성자 표시 등 **누구나 보는 곳**에 씁니다. 거기에 아이디(username)를 노출하면 안 됩니다.
+- 관리자나 본인에게만 보여줄 때는 `MemberWithUsernameDto`를 씁니다.
+
+### 커밋: 관리자용 회원 다건조회 테스트 케이스 추가 (90강)
+
+`ApiV1AdmMemberControllerTest` (새 파일)
+
+```java
+@Test
+@DisplayName("다건조회")
+void t1() throws Exception {
+    ResultActions resultActions = mvc.perform(get("/api/v1/adm/members"));
+
+    List<Member> members = memberService.findAll();
+
+    resultActions
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.length()").value(members.size()));     // ★ 개수
+
+    for (int i = 0; i < members.size(); i++) {                           // ★ 한 명씩 필드 비교
+        Member member = members.get(i);
+        resultActions
+                .andExpect(jsonPath("$[%d].id".formatted(i)).value(member.getId()))
+                .andExpect(jsonPath("$[%d].username".formatted(i)).value(member.getUsername()))
+                ...;
+    }
+}
+```
+
+구현을 먼저 했다면 **뒤늦게라도 테스트 케이스를 꼭 추가**합니다.
+
+### 스프링 시큐리티가 말하는 인증/인가 (90강)
+
+| 용어 | 뜻 |
+|---|---|
+| **인증** | 매 요청마다 인증정보가 유효한지 확인하고, **요청을 보낸 사람이 누구인지** 알아내는 것. "너 누구니?" |
+| **인가** | 인증 이후, 그 사람이 **현재 URL(엔드포인트)에 접근할 권한**이 있는지 체크. "네 권한으로 거기 갈 수 있니?" |
+| **로그인** | username, password를 보내서 **인증정보(apiKey, accessToken)를 받는 것**. 인증과는 완전히 다름 |
+
+- 글 수정 때 "요청자가 작성자인가" 체크도 넓은 의미의 인가지만, **스프링 시큐리티가 말하는 인가는 아닙니다**.
+- 시큐리티의 인가는 **엔드포인트 접근 권한**만 뜻합니다. 그래서 시큐리티만으로 모든 인가를 커버할 수는 없습니다.
+- 시큐리티가 없으면 관리자 컨트롤러의 **모든 메서드마다** `getActor()` + `isAdmin()` 체크를 직접 써야 합니다.
+
+---
+
+## 91~92강: 내 정보 응답 간소화, 관리자용 회원 단건조회
+
+### 커밋: 내 정보 조회 테스트 케이스 수정 (91강)
+
+```java
+// 전: RsData로 감싼 응답
+.andExpect(jsonPath("$.resultCode").value("200-1"))
+.andExpect(jsonPath("$.data.id").value(member.getId()))
+
+// 후: DTO가 바로 응답 바디
+.andExpect(jsonPath("$.id").value(member.getId()))
+.andExpect(jsonPath("$.username").value(member.getUsername()))   // ★ username 추가
+.andExpect(jsonPath("$.name").value(member.getName()));
+```
+
+### 커밋: 내 정보 조회 응답 간소화 및 username 추가 (91강)
+
+`ApiV1MemberController`
+
+```java
+public MemberWithUsernameDto me() {                  // ★ RsData<MemberDto> → MemberWithUsernameDto
+    Member actor = memberService.findById(rq.getActor().getId()).get();
+
+    return new MemberWithUsernameDto(actor);          // ★ 조회는 성공/실패 메시지가 굳이 필요 없음
+}
+```
+
+### 커밋: 관리자용 회원 단건조회 테스트 케이스 추가 (92강)
+
+```java
+@Test
+@DisplayName("단건조회")
+void t2() throws Exception {
+    int id = 1;
+
+    ResultActions resultActions = mvc.perform(get("/api/v1/adm/members/" + id));
+
+    Member member = memberService.findById(id).get();
+
+    resultActions
+            .andExpect(handler().methodName("getItem"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.id").value(member.getId()))
+            .andExpect(jsonPath("$.username").value(member.getUsername()))
+            ...;
+}
+```
+
+### 커밋: 관리자용 회원 단건조회 API 구현 (92강)
+
+```java
+@GetMapping("/{id}")
+@Transactional(readOnly = true)
+public MemberWithUsernameDto getItem(
+        @PathVariable int id
+) {
+    Member member = memberService.findById(id).get();
+
+    return new MemberWithUsernameDto(member);
+}
+```
+
+---
+
+## 93~94강: 관리자 권한 체크, 관리자용 글 통계
+
+### 커밋: 관리자 권한 체크 테스트 케이스 추가 (93강)
+
+- 기존 t1, t2: `admin`의 apiKey를 헤더에 넣어서 요청 → 성공해야 함
+- 새 t3, t4: `user1`로 요청 → **403**
+
+```java
+@Test
+@DisplayName("다건조회, without permission")
+void t3() throws Exception {
+    Member actor = memberService.findByUsername("user1").get();     // ★ 일반 회원
+    String actorApiKey = actor.getApiKey();
+
+    ResultActions resultActions = mvc
+            .perform(
+                    get("/api/v1/adm/members")
+                            .header("Authorization", "Bearer " + actorApiKey)
+            );
+
+    resultActions
+            .andExpect(status().isForbidden())                       // ★ 403
+            .andExpect(jsonPath("$.resultCode").value("403-1"))
+            .andExpect(jsonPath("$.msg").value("권한이 없습니다."));
+}
+```
+
+### 커밋: 관리자용 회원 API는 관리자만 사용하도록 제한 (93강)
+
+`Member`
+
+```java
+public boolean isAdmin() {
+    if ("system".equals(username)) return true;     // ★ username으로 관리자 판단 (임시)
+    if ("admin".equals(username)) return true;
+
+    return false;
+}
+```
+
+`ApiV1AdmMemberController`
+
+```java
+private final Rq rq;
+
+public List<MemberWithUsernameDto> getItems() {
+    Member actor = rq.getActor();                    // ★ 인증
+
+    if (!actor.isAdmin())                            // ★ 인가
+        throw new ServiceException("403-1", "권한이 없습니다.");
+    ...
+}
+
+public MemberWithUsernameDto getItem(@PathVariable int id) {
+    Member actor = rq.getActor();                    // ★ 메서드마다 똑같은 3줄 반복
+
+    if (!actor.isAdmin())
+        throw new ServiceException("403-1", "권한이 없습니다.");
+    ...
+}
+```
+
+`isAdmin()`은 username만 보기 때문에 **토큰으로 만든 Member로도 판단 가능**합니다. DB를 안 봅니다.
+
+### 커밋: 관리자용 게시물 통계 API 테스트 케이스 추가 (94강)
+
+`ApiV1AdmPostController` (빈 껍데기) + `ApiV1AdmPostControllerTest`
+
+```java
+@Test
+@DisplayName("count")
+void t1() throws Exception {
+    ResultActions resultActions = mvc.perform(get("/api/v1/adm/posts/count"));
+
+    resultActions
+            .andExpect(handler().methodName("count"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.all").value(postService.count()));   // ★ 전체 글 수
+}
+```
+
+### 커밋: 관리자용 게시물 통계 API 구현 (94강)
+
+```java
+public record AdmPostCountResBody(
+        long all
+) {
+}
+
+@GetMapping("/count")
+@Transactional(readOnly = true)
+public AdmPostCountResBody count() {
+    return new AdmPostCountResBody(
+            postService.count()
+    );
+}
+```
+
+### 커밋: 관리자용 게시물 통계 API에 관리자 권한 체크 추가 (94강)
+
+```java
+public AdmPostCountResBody count() {
+    Member actor = rq.getActor();                    // ★ 또 같은 3줄
+    if (!actor.isAdmin())
+        throw new ServiceException("403-1", "권한이 없습니다.");
+    ...
+}
+```
+
+테스트에도 `admin`의 apiKey 헤더를 추가했습니다.
+
+---
+
+## 95~99강: 스프링 시큐리티 도입
+
+### 95강: 입구컷은 초반에 할수록 좋다
+
+- 관리자 체크 3줄이 메서드마다 반복됩니다. 관리자 API가 늘어날수록 계속 늘어납니다.
+- 인증/인가를 **컨트롤러에 들어오기 전, 입구에서** 한 번에 끊어 버리면 이후 로직이 간결해집니다.
+- 그 입구 역할을 하는 게 **스프링 시큐리티**입니다.
+
+### 커밋: 스프링 시큐리티 의존성 추가 (96강)
+
+`build.gradle.kts`
+
+```kotlin
+implementation("org.springframework.boot:spring-boot-starter-security")
+testImplementation("org.springframework.boot:spring-boot-starter-security-test")
+```
+
+**추가만 하면 생기는 일 (96강)**
+
+- 아무 설정이 없으면 시큐리티는 **디폴트 설정**으로 작동합니다.
+- 자체 user 테이블과 로그인 폼을 가지고, **로그인 안 한 사람은 아무것도 못 하게** 막습니다.
+- 우리 apiKey, JWT 인증을 **전혀 이해하지 못하고 독단적으로** 작동합니다. 그래서 기존 API가 다 막힙니다.
+
+| 구분 | 직접 구현 (지금까지) | 스프링 시큐리티 (선언적) |
+|---|---|---|
+| 방식 | 코드에서 직접 | 설정, 어노테이션으로 선언 |
+| 위치 | 각 컨트롤러의 if문 | 필터 기반, `@PreAuthorize` 등 |
+| 변경 시 | 여러 곳 수정 | 설정만 수정 |
+| 일관성 | 개발자마다 다름 | 프레임워크가 보장 |
+| 학습 | 쉬움, 커지면 복잡 | 진입장벽 있음, 강력함 |
+
+### 커밋: SecurityConfig 추가, 모든 요청 허용, h2-console 허용, csrf 비활성화 (97강)
+
+`global/security/SecurityConfig` (새 파일)
+
+```java
+@Configuration
+@RequiredArgsConstructor
+public class SecurityConfig {
+    @Bean
+    public SecurityFilterChain filterChain(HttpSecurity http) {
+        http
+                .authorizeHttpRequests(
+                        auth -> auth
+                                .requestMatchers("/favicon.ico").permitAll()
+                                .requestMatchers("/h2-console/**").permitAll()
+                                .requestMatchers("/**").permitAll()          // ★ 일단 전부 허용 (기존처럼 작동)
+                                .anyRequest().authenticated()
+                )
+                .headers(
+                        headers -> headers
+                                .frameOptions(
+                                        HeadersConfigurer.FrameOptionsConfig::sameOrigin   // ★ h2-console은 iframe을 씀
+                                )
+                )
+                .csrf(AbstractHttpConfigurer::disable);                       // ★ REST API는 csrf 끔
+
+        return http.build();
+    }
+}
+```
+
+### 98강: REST API에서 CSRF 방어를 안 해도 되는 이유, SameSite
+
+| SameSite | 쿠키 전송 조건 | 보안 |
+|---|---|---|
+| None | 모든 상황 (크로스 사이트 포함) | 낮음, HTTPS 필수 |
+| **Lax** (2020년 이후 기본값) | 같은 사이트 + 크로스 사이트의 GET(링크 이동 등) | 보통 |
+| Strict | 완전히 같은 사이트만 | 높음 |
+
+**CSRF에 안전하기 위한 전제**
+
+- 상태를 바꾸는 요청(회원정보 변경, 글 작성/삭제)은 GET이 아니라 **POST, PUT, DELETE**로 만든다.
+- **CORS**로 허용할 도메인, 메서드, 헤더를 엄격하게 관리한다.
+
+**인증정보 저장 위치 고르기** (둘 다 CSRF에 안전)
+
+| 상황 | 추천 |
+|---|---|
+| 프론트와 백의 도메인을 맞출 수 있음 (`www.slog.gg`, `api.slog.gg`) | **쿠키** (HttpOnly, SameSite=Lax) + fetch에 `credentials: "include"` |
+| 그 외 | **localStorage** + `Authorization` 헤더 직접 첨부 |
+
+`www.slog.gg`와 `api.slog.gg`는 쿠키 입장에서는 SameSite지만 Origin 기준으로는 Cross-Origin입니다. 그래서 `credentials: "include"`가 없으면 쿠키가 안 갑니다.
+
+### 99강: 시큐리티가 잘 작동하는 미래 모습
+
+```java
+@GetMapping("/count")
+public AdmPostCountResBody count() {
+    // Member actor = rq.getActor();                              // ★ 제거될 예정
+    // if (!actor.isAdmin())
+    //     throw new ServiceException("403-1", "권한이 없습니다.");
+
+    return new AdmPostCountResBody(postService.count());
+}
+```
+
+| 지금 | 목표 |
+|---|---|
+| 요청 → **컨트롤러 실행** → 인증 → 인가 | 요청 → **시큐리티**(인증 → 인가) → 컨트롤러 실행 |
+
+**시큐리티가 모르는 것들**
+
+- DB (JPA, Member 엔티티, MemberRepository)
+- JWT (accessToken)
+- apiKey (리프레시 토큰)
+- 우리가 두 토큰을 같이 쓴다는 것
+- 우리가 `Authorization` 헤더와 쿠키를 **동시에** 허용한다는 것
+
+그래서 이것들을 시큐리티에게 **우리가 알려줘야** 합니다.
+
+---
+
+## 100~103강: 필터와 시큐리티의 작동 방식
+
+### 100강: 시큐리티는 액션 메서드 전에 작동한다
+
+| 단계 | 비유 | 역할 |
+|---|---|---|
+| **필터** | 학교 정문 경비원 | 요청이 서버에 오자마자 가로채서 검사. **시큐리티의 인증/인가는 여기서** |
+| 인터셉터 | 교실 앞 선생님 | 필터 다음 단계에서 한 번 더 확인 |
+| 컨트롤러 | 교실 | 실제 일 |
+
+권한이 없으면 액션 메서드는 **아예 실행되지 않고** 바로 거절(403 등)됩니다.
+
+### 101강: 우리가 시큐리티에 맞춰야 한다
+
+시큐리티는 보안을 위해 자기 스타일대로 움직입니다. 시큐리티를 우리 코드에 맞추는 게 아니라 **우리가 시큐리티 방식에 맞춰야** 합니다.
+
+### 102강: 최종적으로 인증 여부를 판단하는 필터
+
+- 시큐리티의 많은 필터 중 **`UsernamePasswordAuthenticationFilter`** 근처에서 "인증이 됐나"를 판단합니다.
+- 그러니 **그 필터보다 먼저** 우리 필터가 작동해서, 우리 인증 방식(apiKey, JWT)을 **시큐리티가 이해하는 형태로 바꿔** 놓아야 합니다.
+
+```
+요청 → 시큐리티 → [우리 필터: apiKey/JWT를 시큐리티 형태로 변환] → 인증 → 인가 → 컨트롤러
+```
+
+### 103강: REST API에서 시큐리티 작업이 많은 이유
+
+| | 타임리프 (전통 웹) | REST API + JWT |
+|---|---|---|
+| 로그인/인증 | 폼 로그인, 세션, 쿠키. 시큐리티가 **알아서** | 토큰을 헤더로. 시큐리티 기본 동작과 다름 |
+| 우리가 할 일 | 거의 없음 | **커스텀 필터**, 인증 객체 변환 등 직접 |
+
+---
+
+## 104강: 비밀번호 암호화
+
+### 커밋: PasswordEncoder로 비밀번호 암호화 (104강)
+
+`SecurityConfig`
+
+```java
+@Bean
+public PasswordEncoder passwordEncoder() {
+    return new BCryptPasswordEncoder();          // ★ 시큐리티가 제공하는 단방향 암호화
+}
+```
+
+`MemberService`
+
+```java
+private final PasswordEncoder passwordEncoder;
+
+public Member join(String username, String password, String nickname) {
+    ...
+    password = passwordEncoder.encode(password);      // ★ 저장 전에 암호화
+
+    Member member = new Member(username, password, nickname);
+    return memberRepository.save(member);
+}
+
+public void checkPassword(Member member, String password) {
+    if (!passwordEncoder.matches(password, member.getPassword()))   // ★ 평문 vs 암호문 비교
+        throw new ServiceException("401-1", "비밀번호가 일치하지 않습니다.");
+}
+```
+
+`ApiV1MemberController.login`
+
+```java
+// 전
+if (!member.getPassword().equals(reqBody.password()))
+    throw new ServiceException("401-2", "비밀번호가 일치하지 않습니다.");
+
+// 후
+memberService.checkPassword(member, reqBody.password());   // ★ 비교 방법은 서비스가 앎
+```
+
+**왜 암호화하나**
+
+- 해킹당해도 비밀번호 원문이 털리지 않음
+- 내부 직원(개발자)도 원문을 못 봄
+- 법으로 정해져 있음
+
+**왜 복호화가 불가능한 알고리즘인가**
+
+- 암호화된 값을 가져가도 원래 비밀번호로 되돌릴 수 없습니다.
+- 로그인할 때는 입력한 비밀번호를 **같은 방식으로 다시 암호화해서 비교**합니다. 되돌릴 필요가 없습니다.
+- BCrypt는 같은 비밀번호도 매번 다른 값이 나옵니다(salt). 그래서 `equals`가 아니라 `matches`로 비교해야 합니다.
+
+> 이전에 평문 비밀번호로 저장된 H2 DB 파일이 있으면 로그인이 실패합니다. **DB 파일을 지우고** 서버를 다시 켜서 샘플 회원을 새로 만드세요.
+
+---
+
+## 105~107강: 커스텀 필터 추가와 실험
+
+### 커밋: CustomAuthenticationFilter 추가 (105강)
+
+`global/security/CustomAuthenticationFilter` (새 파일)
+
+```java
+@Component
+@RequiredArgsConstructor
+public class CustomAuthenticationFilter extends OncePerRequestFilter {   // ★ 요청당 딱 1번 실행되는 필터
+    @Override
+    protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain) throws ServletException, IOException {
+        System.out.println("CustomAuthenticationFilter: Processing request for " + request.getRequestURI());
+
+        filterChain.doFilter(request, response);     // ★ 다음 필터로 넘김
+    }
+}
+```
+
+### 커밋: 커스텀 필터가 UsernamePasswordAuthenticationFilter 전에 작동하도록 설정 (105강)
+
+`SecurityConfig`
+
+```java
+private final CustomAuthenticationFilter customAuthenticationFilter;
+
+...
+        .csrf(AbstractHttpConfigurer::disable)
+        .addFilterBefore(customAuthenticationFilter, UsernamePasswordAuthenticationFilter.class);   // ★ 바로 전에
+```
+
+### 커밋: System.out.println 대신 logger.debug 사용 (105강)
+
+```java
+logger.debug("Processing request for " + request.getRequestURI());   // ★ 부모 클래스가 주는 logger
+```
+
+하지만 이대로는 **출력이 안 됩니다**. 로그 레벨이 맞지 않아서입니다.
+
+### 커밋: com.back 패키지 로그 레벨을 DEBUG로 설정 (105강)
+
+`application.yaml`
+
+```yaml
+logging:
+  level:
+    com.back: DEBUG          # ★ 우리 패키지 아래는 DEBUG부터 출력
+```
+
+### 106강: 로그 레벨
+
+| 레벨 | 숫자 | 설명 |
+|---|---|---|
+| TRACE | 0 | 가장 상세 |
+| DEBUG | 1 | 개발/디버깅용 |
+| **INFO** | 2 | **스프링 부트 기본값** |
+| WARN | 3 | 경고 |
+| ERROR | 4 | 에러 |
+| FATAL | 5 | 치명적 |
+
+- 설정한 레벨 **이상**만 출력됩니다. 기본이 INFO라서 DEBUG 로그가 안 보였던 겁니다.
+- 운영은 INFO 이상, 개발/테스트는 DEBUG로 낮추는 게 좋습니다.
+
+### 커밋: 필터 실험 1: /api/ 요청 접근 금지 (107강)
+
+```java
+if (request.getRequestURI().startsWith("/api/")) {
+    response.setStatus(HttpServletResponse.SC_NOT_FOUND);
+    response.setContentType("application/json;charset=UTF-8");
+    response.getWriter().write("{\"resultCode\": \"404-1\", \"msg\": \"메롱\"}");
+    return;                                  // ★ doFilter를 안 부르면 컨트롤러까지 못 감
+}
+
+filterChain.doFilter(request, response);
+```
+
+필터에서 직접 응답을 쓰고 끝내면 **컨트롤러는 실행조차 안 됩니다**. 이게 "입구컷"입니다.
+
+### 커밋: 필터 실험 2: filterChain.doFilter 주석 처리 (107강)
+
+```java
+// filterChain.doFilter(request, response);   // ★ 다음으로 안 넘기면?
+```
+
+응답을 아무것도 안 쓰고 다음으로도 안 넘기면, **빈 응답**이 나가고 요청이 그대로 끝납니다. `doFilter`가 "통과"의 의미입니다.
+
+### 커밋: 필터 실험 원상복구 (107강)
+
+```java
+filterChain.doFilter(request, response);
+```
+
+---
+
+## 108~109강: 필터에서 인증정보 얻기, 순환참조
+
+### 커밋: 필터에서 인증 불필요 요청은 패스, apiKey와 accessToken 얻기 (108강)
+
+`Rq`: 필터에서 쓰도록 `getHeader`, `getCookieValue`를 `private` → `public`
+
+`CustomAuthenticationFilter`
+
+```java
+private final Rq rq;
+
+@Override
+protected void doFilterInternal(...) {
+    // API 요청이 아니라면 패스
+    if (!request.getRequestURI().startsWith("/api/")) {          // ★ h2-console, swagger 등
+        filterChain.doFilter(request, response);
+        return;
+    }
+
+    // 인증, 인가가 필요없는 API 요청이라면 패스
+    if (List.of("/api/v1/members/login", "/api/v1/members/logout", "/api/v1/members/join").contains(request.getRequestURI())) {
+        filterChain.doFilter(request, response);
+        return;
+    }
+
+    String apiKey;
+    String accessToken;
+
+    String headerAuthorization = rq.getHeader("Authorization", "");      // ★ Rq.getActor와 같은 로직
+
+    if (!headerAuthorization.isBlank()) {
+        if (!headerAuthorization.startsWith("Bearer "))
+            throw new ServiceException("401-2", "Authorization 헤더가 Bearer 형식이 아닙니다.");
+
+        String[] headerAuthorizationBits = headerAuthorization.split(" ", 3);
+
+        apiKey = headerAuthorizationBits[1];
+        accessToken = headerAuthorizationBits.length == 3 ? headerAuthorizationBits[2] : "";
+    } else {
+        apiKey = rq.getCookieValue("apiKey", "");
+        accessToken = rq.getCookieValue("accessToken", "");
+    }
+
+    logger.debug("apiKey : " + apiKey);
+    logger.debug("accessToken : " + accessToken);
+
+    filterChain.doFilter(request, response);
+}
+```
+
+이 상태로 서버를 켜면 **순환참조 오류**로 서버가 안 뜹니다.
+
+### 커밋: 순환참조로 인한 스프링 빈 생성 문제 해결 (108강)
+
+`PasswordEncoder` 빈을 `SecurityConfig`에서 `AppConfig`로 옮깁니다.
+
+```java
+// AppConfig
+@Bean
+public PasswordEncoder passwordEncoder() {
+    return new BCryptPasswordEncoder();
+}
+```
+
+### 109강: 순환참조 오류 해설
+
+```
+┌─────┐
+|  customAuthenticationFilter
+↑     ↓
+|  rq
+↑     ↓
+|  memberService
+↑     ↓
+|  securityConfig
+└─────┘
+```
+
+| 순서 | 만들려는 빈 | 필요한 빈 |
+|---|---|---|
+| 1 | `customAuthenticationFilter` | `rq` |
+| 2 | `rq` | `memberService` |
+| 3 | `memberService` | `passwordEncoder` → 그걸 만드는 `securityConfig` |
+| 4 | `securityConfig` | `customAuthenticationFilter` ← **1번으로 돌아옴** |
+
+- 서로 꼬리를 물어서 스프링이 누구부터 만들지 정할 수 없습니다.
+- `passwordEncoder`를 `AppConfig`로 옮기면 3번에서 `securityConfig`가 필요 없어져서 고리가 끊깁니다.
+
+---
+
+## 110~112강: 필터에서 인증하고 입구컷
+
+### 커밋: CustomAuthenticationFilter가 로그인 안 한 요청도 허용 (110강)
+
+```java
+boolean isApiKeyExists = !apiKey.isBlank();
+boolean isAccessTokenExists = !accessToken.isBlank();
+
+if (!isApiKeyExists && !isAccessTokenExists) {     // ★ 인증정보가 아예 없으면
+    filterChain.doFilter(request, response);       // ★ 막지 않고 통과
+    return;
+}
+```
+
+- 글 목록 보기처럼 **로그인 안 한 사람도 쓸 수 있는 기능**이 있습니다.
+- 이 필터는 **"신분증 확인만"** 합니다. 입장 여부는 다른 경비원(시큐리티 설정, `@PreAuthorize` 등)이 결정합니다.
+
+### 커밋: accessToken이나 apiKey가 있으면 필터에서 인증 수행 (111강)
+
+`Rq.setHeader`를 `public`으로 열고, `Rq.getActor`의 인증 로직을 필터에 그대로 옮깁니다.
+
+```java
+private final MemberService memberService;
+
+...
+Member member = null;
+boolean isAccessTokenValid = false;
+
+if (isAccessTokenExists) {
+    Map<String, Object> payload = memberService.payload(accessToken);
+
+    if (payload != null) {
+        int id = (int) payload.get("id");
+        String username = (String) payload.get("username");
+        String name = (String) payload.get("name");
+        member = new Member(id, username, name);     // ★ DB 없이
+
+        isAccessTokenValid = true;
+    }
+}
+
+if (member == null) {
+    member = memberService
+            .findByApiKey(apiKey)
+            .orElseThrow(() -> new ServiceException("401-3", "API 키가 유효하지 않습니다."));
+}
+
+if (isAccessTokenExists && !isAccessTokenValid) {    // ★ 재발급도 필터에서
+    String actorAccessToken = memberService.genAccessToken(member);
+
+    rq.setCookie("accessToken", actorAccessToken);
+    rq.setHeader("Authorization", actorAccessToken);
+}
+
+filterChain.doFilter(request, response);
+```
+
+- 지금은 `Rq.getActor`와 **중복**입니다. 인증은 요청당 **필터에서 딱 1번**만 하면 되니, 나중에 `getActor`의 로직은 제거됩니다.
+- 이 시점에 **t11 테스트가 실패**합니다. 필터에서 던진 `ServiceException`은 `@RestControllerAdvice`가 못 잡기 때문입니다. 전역 예외 처리기는 **컨트롤러 안에서** 난 예외만 처리합니다.
+
+### 커밋: apiKey가 유효하지 않으면 필터에서 입구컷 및 예외 응답 처리 (112강)
+
+`CustomAuthenticationFilter`
+
+```java
+@Override
+protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain) throws ServletException, IOException {
+    logger.debug("Processing request for " + request.getRequestURI());
+
+    try {
+        work(request, response, filterChain);             // ★ 기존 로직은 work()로 분리
+    } catch (ServiceException e) {                        // ★ 필터에서는 예외 처리를 직접
+        RsData<Void> rsData = e.getRsData();
+        response.setContentType("application/json");
+        response.setStatus(rsData.statusCode());
+        response.getWriter().write("""
+                {
+                    "resultCode": "%s",
+                    "msg": "%s"
+                }
+                """.formatted(rsData.resultCode(), rsData.msg()));
+    }
+}
+
+private void work(HttpServletRequest request, HttpServletResponse response, FilterChain filterChain) throws ServletException, IOException {
+    ... // 108~111강 로직
+}
+```
+
+`ApiV1PostControllerTest.t11` (잘못된 apiKey로 글 쓰기)
+
+```java
+.header("Authorization", "Bearer wrong-api-key")
+...
+resultActions
+        // .andExpect(handler().handlerType(ApiV1PostController.class))   // ★ 삭제: 컨트롤러까지 안 감
+        // .andExpect(handler().methodName("write"))
+        .andExpect(status().isUnauthorized())
+        .andExpect(jsonPath("$.resultCode").value("401-3"))
+        .andExpect(jsonPath("$.msg").value("API 키가 유효하지 않습니다."));
+```
+
+- apiKey가 틀리면 **컨트롤러에 들어가기 전에** 필터에서 끊깁니다. 그래서 테스트에서 "어떤 컨트롤러가 처리했나" 검증을 지웠습니다.
+- 응답 JSON 모양(`resultCode`, `msg`)은 기존 전역 예외 처리기와 똑같이 맞춰서, 클라이언트 입장에서는 차이가 없습니다.
+
+---
+
+## 90~112강 정리
+
+| 문제 | 해결 |
+|---|---|
+| 관리자 API가 필요하다 | 90~94강: `/api/v1/adm/members`, `/api/v1/adm/posts/count` |
+| 공개용 DTO에 username을 넣으면 안 됨 | 90강: 관리자, 본인용 `MemberWithUsernameDto` |
+| 메서드마다 `getActor` + `isAdmin` 3줄 반복 | 95~97강: **스프링 시큐리티** 도입 (지금은 전부 permitAll) |
+| 비밀번호가 평문으로 저장됨 | 104강: `BCryptPasswordEncoder`, `encode` / `matches` |
+| 시큐리티는 apiKey, JWT를 모른다 | 105강: `UsernamePasswordAuthenticationFilter` 전에 **커스텀 필터** |
+| 디버그 로그가 안 보임 | 105~106강: `logging.level.com.back: DEBUG` |
+| 필터 → rq → memberService → securityConfig → 필터 | 108~109강: `PasswordEncoder`를 `AppConfig`로 |
+| 로그인 안 한 요청까지 막으면 안 됨 | 110강: 인증정보가 없으면 그냥 통과 |
+| 인증을 필터에서 1번만 | 111강: `getActor` 로직을 필터로 (지금은 중복) |
+| 필터 예외는 `@RestControllerAdvice`가 못 잡음 | 112강: 필터에서 `try-catch`로 JSON 응답 직접 작성 |
+
+**요청 흐름 (112강 시점)**
+
+```
+요청
+ → CustomAuthenticationFilter
+     ├ /api/ 아님, login/logout/join → 통과
+     ├ apiKey도 accessToken도 없음 → 통과 (비로그인)
+     ├ accessToken 유효 → new Member (DB 0번) → 통과
+     ├ accessToken 무효 + apiKey 맞음 → DB 조회 + 새 토큰 발급 → 통과
+     └ apiKey 틀림 → 401-3 JSON 응답 (입구컷, 컨트롤러 안 감)
+ → 시큐리티 인가 (지금은 /** 전부 permitAll)
+ → 컨트롤러 (아직 rq.getActor()로 한 번 더 인증, isAdmin 체크도 컨트롤러에서)
+```
+
+**112강 시점에 남은 숙제**
+
+1. 필터에서 인증한 결과를 **시큐리티에게 알려주지 않음** → 시큐리티가 이해하는 인증 객체로 등록해야 함
+2. `Rq.getActor`와 필터의 인증 로직이 **중복**
+3. 관리자 체크가 아직 컨트롤러 if문 → 시큐리티 설정(인가)으로 옮겨야 함
