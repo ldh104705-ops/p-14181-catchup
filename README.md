@@ -1,6 +1,6 @@
 # p-14181-catchup
 
-스프링부트 인증·인가 강의(1부 API KEY, 2부 HttpOnly 쿠키, 3부 Access Token(JWT), 4부 스프링 시큐리티) **1강 ~ 112강**을 직접 따라 구현한 리포지터리입니다.
+스프링부트 인증·인가 강의(1부 API KEY, 2부 HttpOnly 쿠키, 3부 Access Token(JWT), 4부 스프링 시큐리티) **1강 ~ 122강**을 직접 따라 구현한 리포지터리입니다.
 
 - 1~17강: 글 작성 API를 `apiKey`로 인증하는 단계까지
 - 18~24강: 회원가입·로그인 API를 만들고, 로그인으로 받은 `apiKey`를 `Authorization` 헤더에 담아 보내는 단계까지
@@ -10,6 +10,7 @@
 - 60~75강: **JWT 액세스 토큰** 도입. 만들고(`Ut.jwt.toString`), 검증하고(`isValid`), 내용 꺼내고(`payload`), 로그인 때 발급해서 인증에 우선 사용
 - 76~89강: 토큰만으로 `Member`를 만들어 **DB 조회 0번** 인증, claims에 name 추가, 만료된 accessToken을 apiKey로 **자동 재발급**
 - 90~112강: 관리자 API, **스프링 시큐리티** 도입, 비밀번호 BCrypt 암호화, **커스텀 인증 필터**에서 apiKey/JWT 인증과 입구컷
+- 113~122강: 필터에서 인증한 결과를 **SecurityContext**에 등록, `ROLE_ADMIN` 부여, 관리자·로그인 체크를 **시큐리티 설정(선언적 인가)**으로 옮기고 컨트롤러와 `Rq.getActor`의 수동 체크 제거
 
 ## 목차
 
@@ -65,6 +66,13 @@
 - [108~109강: 필터에서 인증정보 얻기, 순환참조](#108109강-필터에서-인증정보-얻기-순환참조)
 - [110~112강: 필터에서 인증하고 입구컷](#110112강-필터에서-인증하고-입구컷)
 - [90~112강 정리](#90112강-정리)
+- [113강: 커스텀 필터를 먼저 작동시키는 이유](#113강-커스텀-필터를-먼저-작동시키는-이유)
+- [114강: 인증 성공 사실을 시큐리티에게 알리기](#114강-인증-성공-사실을-시큐리티에게-알리기)
+- [115~117강: SecurityUser, 시큐리티가 말하는 인증과 인가](#115117강-securityuser-시큐리티가-말하는-인증과-인가)
+- [118~119강: 관리자 권한을 시큐리티로](#118119강-관리자-권한을-시큐리티로)
+- [120~121강: 로그인 체크도 시큐리티로](#120121강-로그인-체크도-시큐리티로)
+- [122강: Rq.getActor 인증 로직 제거](#122강-rqgetactor-인증-로직-제거)
+- [113~122강 정리](#113122강-정리)
 
 ---
 
@@ -3141,3 +3149,423 @@ resultActions
 1. 필터에서 인증한 결과를 **시큐리티에게 알려주지 않음** → 시큐리티가 이해하는 인증 객체로 등록해야 함
 2. `Rq.getActor`와 필터의 인증 로직이 **중복**
 3. 관리자 체크가 아직 컨트롤러 if문 → 시큐리티 설정(인가)으로 옮겨야 함
+
+---
+
+## 113강: 커스텀 필터를 먼저 작동시키는 이유
+
+코드 변경 없는 개념 강의입니다. 105강에서 `addFilterBefore(customAuthenticationFilter, UsernamePasswordAuthenticationFilter.class)`로 등록한 이유입니다.
+
+**시큐리티 기본 작동 방식**
+
+```
+사용자 요청
+ → UsernamePasswordAuthenticationFilter : 인증   ← 우리 방식(apiKey, accessToken)을 모름
+ → FilterSecurityInterceptor : 인가
+ → 컨트롤러 액션 메서드
+```
+
+**우리가 원하는 작동 방식**
+
+```
+사용자 요청
+ → CustomAuthenticationFilter (추가)             ← 우리 방식으로 먼저 인증
+                                                    → 시큐리티가 이해하는 방식으로 변환해서 저장 (114강)
+ → UsernamePasswordAuthenticationFilter : 인증  ← 이미 인증됐으면 패스
+ → FilterSecurityInterceptor : 인가
+ → 컨트롤러 액션 메서드
+```
+
+- `UsernamePasswordAuthenticationFilter`는 우리 입장에서는 **작동하지 않아야 하는** 필터입니다.
+- 그래서 그 **앞에** 우리 필터를 끼워 넣고, 거기서 인증을 끝내 버립니다.
+
+---
+
+## 114강: 인증 성공 사실을 시큐리티에게 알리기
+
+### 커밋: 필터에서 인증 성공 시 SecurityContext에 인증 정보 등록 (114강)
+
+`CustomAuthenticationFilter.work()` 맨 끝
+
+```java
+if (isAccessTokenExists && !isAccessTokenValid) {
+    ...
+    rq.setHeader("Authorization", actorAccessToken);
+}
+
+UserDetails user = new User(                         // ★ 시큐리티가 아는 사용자 객체
+        member.getUsername(),
+        "",                                          // ★ 비밀번호는 필요 없음
+        List.of()                                    // ★ 권한 목록 (아직 없음)
+);
+
+Authentication authentication = new UsernamePasswordAuthenticationToken(
+        user,
+        user.getPassword(),
+        user.getAuthorities()
+);
+
+// 이 시점 이후부터는 시큐리티가 이 요청을 인증된 사용자의 요청이다.
+SecurityContextHolder                                // ★ 시큐리티에게 "이 사람 인증됨" 등록
+        .getContext()
+        .setAuthentication(authentication);
+
+filterChain.doFilter(request, response);
+```
+
+**왜 필요한가**
+
+- 시큐리티는 우리 `Member`를 **모릅니다**.
+- 우리 방식으로 인증에 성공해도 시큐리티는 그 사실을 모르니, **수동으로 알려줘야** 합니다.
+- 처음부터 시큐리티 방식(폼 로그인 등)으로 로그인했다면 이 과정은 필요 없습니다.
+
+**SecurityContext란?**
+
+| 단계 | 하는 일 |
+|---|---|
+| 요청이 들어옴 | 누가 보냈는지 아직 모름 |
+| 인증 (우리 필터) | 신분증(apiKey, 토큰)을 확인하고 "이 사람은 user1" 이라고 **기록** |
+| 인가 (시큐리티) | 기록된 정보를 보고 "이 URL에 들어가도 되나" 판단 |
+| 요청이 끝남 | 깨끗하게 비워짐. 다음 요청은 처음부터 다시 |
+
+- 한마디로 **"요청이 들어와서 나갈 때까지, 이 요청의 주인이 누구인지 기억하는 임시 메모장"**입니다.
+- 요청마다 따로 관리돼서 여러 명이 동시에 요청해도 섞이지 않습니다.
+
+---
+
+## 115~117강: SecurityUser, 시큐리티가 말하는 인증과 인가
+
+### 커밋: 시큐리티 User를 확장한 SecurityUser 추가 (115강)
+
+시큐리티 기본 `User`에는 `username`, `password`, `authorities`만 있고 **id, name을 넣을 곳이 없습니다**. 그래서 상속해서 만듭니다.
+
+`global/security/SecurityUser.java` (신규)
+
+```java
+@Getter
+public class SecurityUser extends User {             // ★ 시큐리티 User 상속
+    private final int id;                            // ★ 추가
+    private final String name;                       // ★ 추가
+
+    public SecurityUser(
+            int id,
+            String username,
+            String name,
+            Collection<? extends GrantedAuthority> authorities
+    ) {
+        super(username, "", authorities); // 우리의 시나리오(REST API)에서는 이 객체의 비밀번호 필드를 활용할 일이 없다.
+        this.id = id;
+        this.name = name;
+    }
+}
+```
+
+`CustomAuthenticationFilter`
+
+```java
+UserDetails user = new SecurityUser(                 // ★ User → SecurityUser
+        member.getId(),                              // ★
+        member.getUsername(),
+        member.getName(),                            // ★ "" 자리에 name
+        List.of()
+);
+```
+
+### 116강: 비밀번호 없이 어떻게 인증하지? (개념)
+
+`SecurityUser`에 비밀번호를 `""`로 넣는 걸 보고 "시큐리티가 어떻게 인증하지?"라고 생각할 수 있는데, **오해**입니다.
+
+- 인증(신원 확인)은 **시큐리티가 하지 않습니다.** 우리가 우리 방식(apiKey, JWT)으로 합니다.
+- 위의 `user` 객체는 인증하려고 만든 게 아니라, **이미 인증된 `Member`를 시큐리티가 이해하는 모양으로 바꾼 것**뿐입니다.
+- 다만 **인가는 시큐리티 방식을 따릅니다.**
+- 즉 JWT 방식에서는 시큐리티의 인증/인가 기능 중 **인가만** 씁니다.
+
+### 117강: 시큐리티가 말하는 인증과 인가 (개념)
+
+| 용어 | 의미 | 비유 |
+|---|---|---|
+| 인증 | 매 요청마다 인증정보가 유효한지 확인하고, 요청자가 **누구인지** 확인 | "너 누구니?" |
+| 인가 | 인증된 사용자가 **현재 URL에 접근할 권한**이 있는지 체크 | "네 권한으로 거기 갈 수 있나 볼게" |
+| 로그인 | username, password를 보내서 **인증정보를 받는** 행위 | 신분증 발급 |
+
+- **인증과 로그인은 완전히 다릅니다.** 로그인은 한 번, 인증은 요청마다 합니다.
+- "글 수정 시 작성자인지 체크"도 넓게는 인가지만, **스프링 시큐리티가 말하는 인가는 오직 URL 접근 권한 체크**입니다. 작성자 체크는 계속 엔티티(`checkActorCanModify` 등)에서 합니다.
+
+---
+
+## 118~119강: 관리자 권한을 시큐리티로
+
+### 커밋: 관리자 회원에게 ROLE_ADMIN 권한 부여 (118강)
+
+시큐리티가 인가를 하려면 요청자가 관리자인지 알아야 합니다.
+
+```java
+Collection<? extends GrantedAuthority> authorities = member.isAdmin() ?        // ★
+        List.of(new SimpleGrantedAuthority("ROLE_ADMIN")) : List.of();         // ★ 관리자면 ROLE_ADMIN
+
+UserDetails user = new SecurityUser(
+        member.getId(),
+        member.getUsername(),
+        member.getName(),
+        authorities                                  // ★ List.of() → authorities
+);
+```
+
+### 커밋: 시큐리티에서 /api/*/adm/** 요청은 관리자만 허용 (119강)
+
+`SecurityConfig`
+
+```java
+auth -> auth
+        .requestMatchers("/favicon.ico").permitAll()
+        .requestMatchers("/h2-console/**").permitAll()
+        .requestMatchers("/api/*/adm/**").hasRole("ADMIN")   // ★ 이 줄과 아래 줄 순서가 바뀌면 이야기가 다르다
+        .requestMatchers("/**").permitAll()
+        .anyRequest().authenticated()
+```
+
+- `hasRole("ADMIN")`은 권한 목록에 `ROLE_ADMIN`이 있는지 봅니다. `ROLE_` 접두어는 자동으로 붙습니다.
+- **위에 있는 규칙이 우선**입니다. `/**` permitAll이 위로 가면 관리자 규칙은 영원히 적용되지 않습니다.
+
+**`*` 와 `**`**
+
+| 패턴 | 의미 | 예 |
+|---|---|---|
+| `*` | **한 칸만** 아무거나 | `/api/*/adm` → `/api/v1/adm`, `/api/v2/adm` |
+| `**` | **여러 칸** 아무거나 다 | `/api/v1/adm/**` → `/api/v1/adm/members`, `/api/v1/adm/posts/1` |
+
+`/api/*/adm/**`는 `/api/v1/adm/members`, `/api/v2/adm/posts/1`은 해당되지만 `/api/adm/...`처럼 가운데 한 칸이 빠지면 해당되지 않습니다.
+
+### 커밋: 인증/인가 실패 응답을 JSON으로 커스터마이즈 및 테스트 수정 (119강)
+
+이제 관리자가 아니면 **컨트롤러에 들어가기도 전에** 시큐리티가 막습니다. 그래서 테스트에서 "어떤 컨트롤러가 처리했나" 검증을 지웁니다.
+
+`ApiV1AdmMemberControllerTest` t3, t4
+
+```java
+resultActions
+        // .andExpect(handler().handlerType(ApiV1AdmMemberController.class))   // ★ 삭제
+        // .andExpect(handler().methodName("getItems"))                         // ★ 삭제
+        .andExpect(status().isForbidden())
+        .andExpect(jsonPath("$.resultCode").value("403-1"))
+        .andExpect(jsonPath("$.msg").value("권한이 없습니다."));
+```
+
+그런데 시큐리티 기본 실패 응답은 우리 JSON 모양(`resultCode`, `msg`)이 아니라서, 응답 양식을 우리 방식에 맞춥니다.
+
+`SecurityConfig`
+
+```java
+.addFilterBefore(customAuthenticationFilter, UsernamePasswordAuthenticationFilter.class)
+.exceptionHandling(
+        exceptionHandling -> exceptionHandling
+                .authenticationEntryPoint(                       // ★ 인증 실패 (로그인 안 함) → 401
+                        (request, response, authException) -> {
+                            response.setContentType("application/json;charset=UTF-8");
+
+                            response.setStatus(401);
+                            response.getWriter().write(
+                                    """
+                                            {
+                                                 "resultCode": "401-1",
+                                                 "msg": "로그인 후 이용해주세요."
+                                            }
+                                            """
+                            );
+                        }
+                )
+                .accessDeniedHandler(                            // ★ 인가 실패 (권한 없음) → 403
+                        (request, response, accessDeniedException) -> {
+                            response.setContentType("application/json;charset=UTF-8");
+
+                            response.setStatus(403);
+                            response.getWriter().write(
+                                    """
+                                            {
+                                                 "resultCode": "403-1",
+                                                 "msg": "권한이 없습니다."
+                                            }
+                                            """
+                            );
+                        }
+                )
+);
+```
+
+| 상황 | 처리하는 곳 | 응답 |
+|---|---|---|
+| 로그인 안 했는데 로그인 필요 URL | `authenticationEntryPoint` | 401-1 로그인 후 이용해주세요. |
+| 로그인은 했는데 권한 없음 | `accessDeniedHandler` | 403-1 권한이 없습니다. |
+
+### 커밋: 관리자 컨트롤러의 수동 권한 체크 코드 제거 (119강)
+
+`ApiV1AdmMemberController`, `ApiV1AdmPostController`
+
+```java
+public class ApiV1AdmMemberController {
+    private final MemberService memberService;
+    // private final Rq rq;                                  // ★ 삭제
+
+    @GetMapping
+    @Transactional(readOnly = true)
+    public List<MemberWithUsernameDto> getItems() {
+        // Member actor = rq.getActor();                     // ★ 삭제
+        //
+        // if (!actor.isAdmin())                             // ★ 삭제
+        //     throw new ServiceException("403-1", "권한이 없습니다.");
+
+        List<Member> members = memberService.findAll();
+        ...
+```
+
+- 90~94강에서 메서드마다 반복하던 3줄이 **속 시원하게** 사라졌습니다.
+- 관리자 체크는 이제 `SecurityConfig`의 `hasRole("ADMIN")` **한 줄**이 담당합니다. 이런 걸 **선언적 인가**라고 합니다.
+
+---
+
+## 120~121강: 로그인 체크도 시큐리티로
+
+### 커밋: 시큐리티에서 로그인이 필요한 URL 선언 및 테스트 수정 (120강)
+
+`SecurityConfig`
+
+```java
+auth -> auth
+        .requestMatchers(                                    // ★ 비로그인도 OK: 글·댓글 조회
+                HttpMethod.GET,
+                "/api/*/posts",
+                "/api/*/posts/{id:\\d+}",
+                "/api/*/posts/{postId:\\d+}/comments",
+                "/api/*/posts/{postId:\\d+}/comments/{id:\\d+}"
+        ).permitAll()
+        .requestMatchers(                                    // ★ 비로그인도 OK: 로그인, 로그아웃
+                "/api/*/members/login",
+                "/api/*/members/logout"
+        ).permitAll()
+        .requestMatchers(                                    // ★ 비로그인도 OK: 회원가입
+                HttpMethod.POST,
+                "/api/*/members"
+        ).permitAll()
+        .requestMatchers("/api/*/adm/**").hasRole("ADMIN")
+        .requestMatchers("/api/*/**").authenticated()        // ★ 나머지 API는 로그인 필수
+        .anyRequest().permitAll()                            // ★ API 아닌 것(h2-console, swagger 등)은 허용
+```
+
+- `{id:\\d+}`는 **숫자만** 매칭됩니다. `/api/v1/posts/abc` 같은 건 해당되지 않습니다.
+- 기존 `/favicon.ico`, `/h2-console/**` 규칙은 맨 아래 `anyRequest().permitAll()`이 대신 처리하므로 지웠습니다.
+- 위에서부터 차례로: **공개 API → 관리자 API → 나머지 API는 로그인 필수 → API가 아니면 허용**.
+
+`ApiV1PostControllerTest.t10` (로그인 없이 글 쓰기)
+
+```java
+resultActions
+        // .andExpect(handler().handlerType(ApiV1PostController.class))   // ★ 삭제: 컨트롤러까지 안 감
+        // .andExpect(handler().methodName("write"))
+        .andExpect(status().isUnauthorized())
+        .andExpect(jsonPath("$.resultCode").value("401-1"))
+        .andExpect(jsonPath("$.msg").value("로그인 후 이용해주세요."));
+```
+
+- 이제 로그인하지 않은 요청은 액션 메서드에 **진입조차 못 하고** 입구컷됩니다.
+- 401-1 응답은 119강에서 만든 `authenticationEntryPoint`가 보냅니다.
+
+### 커밋: 실험, 글 단건조회 API를 로그인한 사람만 가능하도록 (121강)
+
+```java
+.requestMatchers(
+        HttpMethod.GET,
+        "/api/*/posts",
+        // "/api/*/posts/{id:\\d+}",                         // ★ 공개 목록에서 빼기만 하면
+        "/api/*/posts/{postId:\\d+}/comments",
+        "/api/*/posts/{postId:\\d+}/comments/{id:\\d+}"
+).permitAll()
+```
+
+- 컨트롤러 코드는 한 줄도 안 건드리고, 설정에서 **한 줄 빼는 것만으로** 글 상세보기가 로그인 필수가 됩니다. (`/api/*/**` authenticated에 걸림)
+- 선언적 인가가 얼마나 편한지 보여주는 실험입니다.
+
+### 커밋: 글 단건조회 API 원상복구 (121강)
+
+빼둔 `"/api/*/posts/{id:\\d+}"`를 다시 넣어서 원래대로 되돌립니다.
+
+---
+
+## 122강: Rq.getActor 인증 로직 제거
+
+### 커밋: Rq.getActor의 인증 로직 제거, 필터에서 인증한 actor를 Rq에 저장 (122강)
+
+인증은 이제 커스텀 필터에서 **미리** 하므로, `Rq.getActor()` 안의 인증 로직(111강에서 말한 중복)이 필요 없어졌습니다.
+
+`Rq`
+
+```java
+@RequestScope                                        // ★ 필수: actor는 요청마다 따로
+@Component
+@RequiredArgsConstructor
+public class Rq {
+    // private final MemberService memberService;     // ★ 삭제
+    private final HttpServletRequest req;
+    private final HttpServletResponse resp;
+
+    // public Member getActor() { ... 50줄 넘는 인증 로직 ... }   // ★ 전부 삭제
+
+    @Getter                                          // ★ getActor() 자동 생성 → 컨트롤러 코드는 그대로
+    @Setter
+    private Member actor;
+    ...
+```
+
+`CustomAuthenticationFilter`
+
+```java
+if (isAccessTokenExists && !isAccessTokenValid) {
+    ...
+}
+
+rq.setActor(member);                                 // ★ 필터에서 인증한 회원을 Rq에 넣어둠
+
+Collection<? extends GrantedAuthority> authorities = member.isAdmin() ?
+        ...
+```
+
+- 컨트롤러는 여전히 `rq.getActor()`를 부르지만, 이제 그건 **필터가 넣어둔 값을 꺼내는 getter**일 뿐입니다.
+- **`@RequestScope`가 필수인 이유**: 빈은 기본적으로 싱글톤(앱 전체에서 1개)입니다. `actor` 필드를 가진 `Rq`가 싱글톤이면 **user1의 요청에 user2가 덮어쓸 수 있습니다.** `@RequestScope`로 요청마다 새 `Rq`를 만들어야 안전합니다.
+- `Rq`가 `MemberService`를 더 이상 의존하지 않으니, 108강에서 겪은 **순환참조** 걱정도 줄었습니다.
+
+---
+
+## 113~122강 정리
+
+| 문제 (112강 시점 숙제) | 해결 |
+|---|---|
+| 필터에서 인증해도 시큐리티는 모름 | 114강: `SecurityContextHolder.getContext().setAuthentication(...)` |
+| 시큐리티 `User`엔 id, name 자리가 없음 | 115강: `SecurityUser extends User` |
+| 시큐리티가 관리자인지 모름 | 118강: `isAdmin()`이면 `ROLE_ADMIN` 권한 |
+| 관리자 체크가 컨트롤러 if문 | 119강: `.requestMatchers("/api/*/adm/**").hasRole("ADMIN")`, 컨트롤러 체크 제거 |
+| 시큐리티 기본 실패 응답이 우리 JSON 모양이 아님 | 119강: `authenticationEntryPoint`(401), `accessDeniedHandler`(403) |
+| 로그인 체크도 각 메서드에서 | 120강: 공개 API만 permitAll, `/api/*/**`는 `authenticated()` |
+| `Rq.getActor`와 필터의 인증 로직 중복 | 122강: `Rq`는 `actor`만 들고 있고(`@RequestScope`), 필터가 `setActor` |
+
+**요청 흐름 (122강 시점)**
+
+```
+요청
+ → CustomAuthenticationFilter (우리 방식 인증)
+     ├ 인증정보 없음 → 그냥 통과 (비로그인)
+     ├ apiKey 틀림 → 401-3 JSON (입구컷)
+     └ 인증 성공 → rq.setActor(member)
+                  → SecurityUser(id, username, name, [ROLE_ADMIN?])
+                  → SecurityContext에 등록
+ → 시큐리티 인가 (SecurityConfig, 위에서부터)
+     ├ 공개 API (글·댓글 조회, 로그인, 로그아웃, 가입) → 통과
+     ├ /api/*/adm/** → ROLE_ADMIN 아니면 403-1
+     ├ /api/*/** → 비로그인이면 401-1
+     └ 나머지 → 통과
+ → 컨트롤러 (rq.getActor()는 필터가 넣어둔 값 꺼내기만, 작성자 체크 등은 여전히 엔티티에서)
+```
+
+**용어 한 줄 정리**
+
+- **인증**: 요청마다 "너 누구니?" → 우리 필터가 함
+- **인가**: "그 권한으로 이 URL 가도 돼?" → 시큐리티가 함
+- **로그인**: 인증정보(apiKey, accessToken)를 받는 행위 → 컨트롤러(`/login`)가 함
